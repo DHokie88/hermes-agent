@@ -28,7 +28,10 @@ alibaba_cn = DashScopeProfile(
     name="alibaba-cn", aliases=("dashscope-cn", "alibaba-cloud-cn"),
     display_name="Alibaba Cloud DashScope (China)",
     description="Alibaba Cloud DashScope, mainland-China endpoint",
-    env_vars=("DASHSCOPE_API_KEY", "DASHSCOPE_CN_BASE_URL"),
+    # Mainland stays opt-in. The shared DASHSCOPE_API_KEY is the
+    # international credential, and inheriting it makes doctor present
+    # that key to dashscope.aliyuncs.com.
+    env_vars=("DASHSCOPE_CN_API_KEY", "DASHSCOPE_CN_BASE_URL"),
     base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
 )
 

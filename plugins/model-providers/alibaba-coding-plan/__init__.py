@@ -33,7 +33,9 @@ alibaba_coding_plan_cn = DashScopeProfile(
     display_name="Alibaba Cloud (Coding Plan, China)",
     description="Alibaba Cloud Coding Plan, mainland-China endpoint",
     signup_url="https://help.aliyun.com/zh/model-studio/",
-    env_vars=("ALIBABA_CODING_PLAN_CN_API_KEY", "ALIBABA_CODING_PLAN_API_KEY", "DASHSCOPE_API_KEY", "ALIBABA_CODING_PLAN_CN_BASE_URL"),
+    # Mainland coding stays opt-in. Do not fall through to the shared
+    # DashScope key, or doctor presents it to coding.dashscope.aliyuncs.com.
+    env_vars=("ALIBABA_CODING_PLAN_CN_API_KEY", "ALIBABA_CODING_PLAN_CN_BASE_URL"),
     base_url="https://coding.dashscope.aliyuncs.com/v1", auth_type="api_key",
 )
 
