@@ -279,6 +279,78 @@ def test_bulk_reclaim_first_unbound_still_works(client):
         assert row["assignee"] == "new" and row["claim_lock"] is None
 
 
+# --- PO #1577 R1: backend-enforced no-run precondition on a CARRIED map -------------------------
+# The S5 race at the HTTP boundary: a task claimed after the UI snapshot is absent from the
+# snapshot-built ``expected_run_ids`` map. Before R1 the backend released its post-snapshot run
+# unbound; R1 refuses per-item when a carried map omits a currently-running task.
+
+def test_bulk_reclaim_first_carried_map_omitting_running_task_refuses_per_item(client):
+    """A carried ``expected_run_ids`` map that omits a currently-running task must refuse THAT
+    task per-item (fail closed) instead of releasing its run unbound. The omitted running task
+    keeps its claim, status, generation and assignee; the sibling bound to a current generation
+    proceeds (sibling independence)."""
+    raced, run_raced, _d = _running_with_dead_worker("r1-raced")
+    sibling, run_sib, _d2 = _running_with_dead_worker("r1-sib")
+    r = client.post(BULK, json={
+        "ids": [raced, sibling], "assignee": "new", "reclaim_first": True,
+        "expected_run_ids": {sibling: run_sib}})  # raced omitted, as a stale snapshot would
+    assert r.status_code == 200, r.text
+    results = {e["id"]: e for e in r.json()["results"]}
+    assert results[raced]["ok"] is False
+    assert "run generation" in results[raced]["error"], results[raced]["error"]
+    assert results[sibling]["ok"] is True
+    row_raced, row_sib = _task_row(raced), _task_row(sibling)
+    assert row_raced["status"] == "running" and row_raced["claim_lock"] is not None
+    assert row_raced["current_run_id"] == run_raced  # the post-snapshot run is intact
+    assert row_raced["assignee"] == "worker"  # NOT reassigned by the stale decision
+    assert row_sib["assignee"] == "new" and row_sib["claim_lock"] is None
+
+
+def test_bulk_reclaim_first_carried_empty_map_running_task_refuses(client):
+    """A carried but EMPTY map is still a generation-bound declaration: a running task absent
+    from it is refused per-item, not released unbound."""
+    tid, _run, _d = _running_with_dead_worker("r1-empty")
+    r = client.post(BULK, json={
+        "ids": [tid], "assignee": "new", "reclaim_first": True, "expected_run_ids": {}})
+    assert r.status_code == 200, r.text
+    results = {e["id"]: e for e in r.json()["results"]}
+    assert results[tid]["ok"] is False
+    row = _task_row(tid)
+    assert row["status"] == "running" and row["claim_lock"] is not None
+    assert row["assignee"] == "worker"
+
+
+def test_bulk_reclaim_first_carried_map_nonrunning_omitted_still_assigns(client):
+    """R1 must not over-refuse: a task with nothing to reclaim (never running) that is omitted
+    from a carried map still falls through to the assign — its reclaim half is a no-op."""
+    run_tid, run_r, _d = _running_with_dead_worker("r1-run")
+    idle = client.post("/api/plugins/kanban/tasks",
+                       json={"title": "r1-idle", "assignee": "worker"}).json()["task"]["id"]
+    r = client.post(BULK, json={
+        "ids": [run_tid, idle], "assignee": "new", "reclaim_first": True,
+        "expected_run_ids": {run_tid: run_r}})  # idle omitted (never running)
+    assert r.status_code == 200, r.text
+    results = {e["id"]: e for e in r.json()["results"]}
+    assert results[run_tid]["ok"] is True
+    assert results[idle]["ok"] is True
+    assert _task_row(idle)["assignee"] == "new"
+
+
+def test_bulk_reclaim_first_field_absent_legacy_unbound_preserved(client):
+    """R1 contract boundary: when ``expected_run_ids`` is ENTIRELY ABSENT the legacy unbound
+    non-UI contract is preserved — a running task is released by the shared fences (a
+    confirmed-dead worker releases), not refused for a missing generation."""
+    tid, _run, _d = _running_with_dead_worker("r1-absent")
+    body = {"ids": [tid], "assignee": "new", "reclaim_first": True}
+    r = client.post(BULK, json=body)
+    assert r.status_code == 200, r.text
+    assert "expected_run_ids" not in body  # the field is genuinely absent from the request
+    results = {e["id"]: e for e in r.json()["results"]}
+    assert results[tid]["ok"] is True
+    row = _task_row(tid)
+    assert row["claim_lock"] is None and row["assignee"] == "new"
+
+
 # --- concurrency at the boundary ------------------------------------------------------------------
 
 def test_concurrent_stale_vs_current_reclaims(client, app):

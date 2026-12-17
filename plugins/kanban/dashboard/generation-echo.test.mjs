@@ -43,7 +43,7 @@ if (idx <= 0) {
 const instrumented =
   src.slice(0, idx) +
   '\n  globalThis.__KANBAN_GEN_TEST__ = {' +
-  ' displayedRunGeneration, planReclaim, planReassign, bulkExpectedRunIds };\n' +
+  ' displayedRunGeneration, planReclaim, planReassign, bulkExpectedRunIds, bulkFailureNotice };\n' +
   src.slice(idx);
 
 function makeSandbox() {
@@ -111,7 +111,7 @@ if (!GEN || !GEN.planReclaim) {
   console.error('RED: generation-echo functions not reachable — UI sends no run generation.');
   process.exit(1);
 }
-const { displayedRunGeneration, planReclaim, planReassign, bulkExpectedRunIds } = GEN;
+const { displayedRunGeneration, planReclaim, planReassign, bulkExpectedRunIds, bulkFailureNotice } = GEN;
 
 // The IIFE must have registered the page (proves it ran to completion).
 assert.ok(sandbox.__registered && sandbox.__registered.kanban,
@@ -229,6 +229,38 @@ check('empty / missing selection -> empty map', () => {
 });
 check('board without columns -> empty map', () => {
   assert.deepEqual(bulkExpectedRunIds({}, ['t_r1']), {});
+});
+
+// R2 (PO #1577): the bulk reclaim-reassign refusal must be visible and operator-actionable
+// (refresh/re-select), never a silent success or raw plumbing. Mirrors the single-path
+// "Cannot verify ... refresh the board" UX. These pin the pure wording helper applyBulk uses.
+console.log('# bulkFailureNotice (R2: actionable bulk-refusal wording)');
+const RACE_ERR = 'reclaim-reassign refused: this task is running but the request carried no run generation for it';
+check('reclaim_first refusal carries refresh/re-select guidance', () => {
+  const msg = bulkFailureNotice([{ id: 't_x', ok: false, error: RACE_ERR }], 2, true);
+  assert.ok(msg.includes('1 of 2 failed'), msg);
+  assert.ok(msg.includes('t_x'), msg);
+  assert.ok(/refresh the board and re-select/.test(msg), msg);
+});
+check('reclaim_first refusal names the per-item reason (not raw plumbing)', () => {
+  const msg = bulkFailureNotice([{ id: 't_x', ok: false, error: RACE_ERR }], 1, true);
+  assert.ok(msg.includes(RACE_ERR), msg);
+});
+check('non-reclaim bulk refusal carries no reclaim guidance', () => {
+  const msg = bulkFailureNotice([{ id: 't_a', ok: false, error: 'assign refused' }], 1, false);
+  assert.ok(msg.includes('1 of 1 failed'), msg);
+  assert.ok(!/reclaiming a running task/.test(msg), msg);
+});
+check('truncates the id list to the first 3 but counts all', () => {
+  const failed = [1, 2, 3, 4, 5].map(function (i) { return { id: 't' + i, ok: false, error: 'e' }; });
+  const msg = bulkFailureNotice(failed, 5, true);
+  assert.ok(msg.includes('5 of 5 failed'), msg);
+  assert.ok(msg.includes('t1') && msg.includes('t2') && msg.includes('t3'), msg);
+  assert.ok(!msg.includes('t4'), msg);
+});
+check('missing per-item error renders as "refused"', () => {
+  const msg = bulkFailureNotice([{ id: 't_c', ok: false }], 1, false);
+  assert.ok(msg.includes('t_c (refused)'), msg);
 });
 
 console.log(`\n${passed} passed, ${failures.length} failed`);

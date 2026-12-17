@@ -375,6 +375,22 @@
     return map;
   }
 
+  // R2 (PO #1577): operator-actionable wording for a bulk patch that came back with
+  // per-item refusals. The backend now fails closed per-item on a reclaim-reassign bulk
+  // when a selected task turned out to be running with no run generation carried in the
+  // request (the stale-decision window R1 closes). Surface the refresh/re-select action so
+  // the refusal is never presented as a silent success or as raw plumbing text. Pure so the
+  // wording is reviewable/testable independent of the React tree.
+  function bulkFailureNotice(failed, total, reclaimFirst) {
+    const detail = failed.slice(0, 3).map(function (f) {
+      return f.id + " (" + (f.error || "refused") + ")";
+    }).join("; ");
+    const head = failed.length + " of " + total + " failed: ";
+    if (!reclaimFirst) return head + detail;
+    return head + detail +
+      " — refresh the board and re-select before reclaiming a running task.";
+  }
+
   // The SDK's Select component fires ``onValueChange(value)`` directly
   // (it's a shadcn-style popup, not a native <select>). Older plugin
   // code calls ``onChange({target: {value}})`` which silently never
@@ -1200,8 +1216,7 @@
             const failed = (res.results || []).filter(function (r) { return !r.ok; });
             if (failed.length > 0) {
               setError(tx(t, "bulkFailed", "Bulk: ") +
-                `${failed.length} of ${res.results.length} failed: ` +
-                failed.slice(0, 3).map(function (f) { return `${f.id} (${f.error})`; }).join("; "));
+                bulkFailureNotice(failed, res.results.length, !!finalPatch.reclaim_first));
               setFailedIds(new Set(failed.map(function (f) { return f.id; })));
             } else {
               setFailedIds(new Set());
