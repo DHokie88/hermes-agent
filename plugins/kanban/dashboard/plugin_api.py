@@ -913,25 +913,47 @@ def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str],
     if payload.assignee is not None:
         try:
             if payload.reclaim_first:
-                # PO #1577 R1 — backend-enforced no-run precondition. When the client
-                # CARRIES a generation-bound ``expected_run_ids`` map, a task that is
-                # currently running but ABSENT from that map must not be released unbound:
-                # that is the stale-decision window where a task claimed after the UI
-                # snapshot is omitted from the snapshot-built map, and an unbound reclaim
-                # would destroy the run the operator never saw (Critic t_c5e47a69 S5).
+                # PO #1577 R1 / #1587 R5 — backend-enforced no-run precondition.
+                # When the client CARRIES a generation-bound ``expected_run_ids`` map,
+                # a task that is currently running but ABSENT from that map must not be
+                # released unbound: that is the stale-decision window where a task claimed
+                # after the UI snapshot is omitted from the snapshot-built map, and an
+                # unbound reclaim would destroy the run the operator never saw (Critic
+                # t_c5e47a69 S5).  R5 closes the guard→claim→reclaim TOCTOU window:
+                # never invoke unbound reclaim for a carried-map omitted id.
                 # Refuse per-item — fail closed, visible actionable error, sibling
-                # independence preserved. When the field is entirely absent the legacy
+                # independence preserved.  When the field is entirely absent the legacy
                 # unbound non-UI contract (S6c / BulkTaskBody docstring) stands unchanged.
                 carried = payload.expected_run_ids is not None
                 gen = (payload.expected_run_ids or {}).get(tid)
-                if carried and gen is None and _task_has_reclaimable_claim(conn, tid):
-                    entry.update(ok=False, error=(
-                        "reclaim-reassign refused: this task is running but the request "
-                        "carried no run generation for it — refresh the board and "
-                        "re-select before reclaiming"))
+                if carried and gen is None:
+                    # Carried-map omitted id: refuse if currently running, else assign
+                    # directly via assign_task (atomic write_txn check — no unbound reclaim).
+                    # R5: the previous path fell through to reassign_task(reclaim_first=True,
+                    # expected_run_id=None) which is an unbound reclaim that can release a
+                    # post-snapshot run when a claim commits between the guard read and the
+                    # reclaim read.  assign_task's write_txn (BEGIN IMMEDIATE) catches a
+                    # claim that appeared after the guard check — RuntimeError means the
+                    # task became running; refuse per-item (fail closed).
+                    if _task_has_reclaimable_claim(conn, tid):
+                        entry.update(ok=False, error=(
+                            "reclaim-reassign refused: this task is running but the request "
+                            "carried no run generation for it — refresh the board and "
+                            "re-select before reclaiming"))
+                    else:
+                        try:
+                            ok = kanban_db.assign_task(conn, tid, payload.assignee or None)
+                            if not ok:
+                                entry.update(ok=False, error="assign refused")
+                        except RuntimeError:
+                            entry.update(ok=False, error=(
+                                "reclaim-reassign refused: this task became running after "
+                                "the board snapshot — refresh and re-select before "
+                                "reclaiming"))
                 else:
-                    # Generation carried per task: a stale ``expected_run_ids`` entry
-                    # refuses THIS task's reclaim-reassign instead of acting on its run.
+                    # Generation carried per task, or field absent (legacy unbound
+                    # contract): a stale ``expected_run_ids`` entry refuses THIS task's
+                    # reclaim-reassign instead of acting on its run.
                     ok = kanban_db.reassign_task(
                         conn, tid, payload.assignee or None, reclaim_first=True,
                         expected_run_id=gen)

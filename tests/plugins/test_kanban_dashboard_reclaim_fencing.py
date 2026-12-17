@@ -351,6 +351,151 @@ def test_bulk_reclaim_first_field_absent_legacy_unbound_preserved(client):
     assert row["claim_lock"] is None and row["assignee"] == "new"
 
 
+# --- R5 TOCTOU: claim between guard check and assign (Critic t_b0994d2d shapes A/B) -----------
+
+class _StubCursor:
+    """Minimal cursor for the RaceConn guard intercept."""
+    def __init__(self, row):
+        self._row = row
+    def fetchone(self):
+        return self._row
+    def fetchall(self):
+        return [self._row] if self._row is not None else []
+    def close(self):
+        pass
+
+
+class _RaceConn:
+    """Request-side conn wrapper. The FIRST guard-shaped SELECT runs for real and
+    its pre-claim row is materialised; then the race callback commits a real claim
+    on a SECOND connection; only then is the pre-claim row returned to the guard.
+    Every other statement is the real, unmodified path on the real connection.
+
+    Used to reproduce the Critic t_b0994d2d TOCTOU shapes A/B deterministically:
+    a claim commits strictly AFTER _task_has_reclaimable_claim returned False but
+    BEFORE the assign/reclaim reads the row."""
+    _GUARD_SQL = "SELECT status, claim_lock FROM tasks WHERE id = ?"
+
+    def __init__(self, real, race=None):
+        self._real = real
+        self._race = race
+        self._fired = False
+        self.guard_reads = 0
+        self.race_committed = False
+
+    def execute(self, sql, params=()):
+        if self._GUARD_SQL in sql and not self._fired:
+            self._fired = True
+            self.guard_reads += 1
+            cur = self._real.execute(sql, params)
+            row = cur.fetchone()
+            cur.close()
+            if self._race is not None:
+                self._race()
+                self.race_committed = True
+            return _StubCursor(row)
+        return self._real.execute(sql, params)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def _load_plugin_module():
+    """Load the full plugin_api module (not just the router) for direct function access."""
+    repo_root = Path(__file__).resolve().parents[2]
+    plugin_file = repo_root / "plugins" / "kanban" / "dashboard" / "plugin_api.py"
+    assert plugin_file.exists(), f"plugin file missing: {plugin_file}"
+    spec = importlib.util.spec_from_file_location(
+        "r5_toctou_plugin_test", plugin_file)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_bulk_r5_toctou_claim_between_guard_and_assign_refuses(kanban_home):
+    """R5 TOCTOU interleaving: a claim that commits between the guard check
+    (_task_has_reclaimable_claim) and the assign is caught by assign_task's atomic
+    write_txn — the post-snapshot run is NOT released unbound.
+
+    Exercises the actual new decision path (assign_task for carried-map omitted ids)
+    rather than only the removed old hook (reassign_task with unbound reclaim).
+    Discriminates original base RED (unbound reclaim releases the post-snapshot run)
+    vs successor GREEN (assign_task catches the claim, refuses per-item).
+
+    Critic t_b0994d2d shapes A/B reproduced deterministically with two DB connections."""
+    mod = _load_plugin_module()
+
+    # Create a task that is NOT running (the stale-snapshot shape).
+    conn = _conn()
+    try:
+        created = kb.create_task(conn, title="r5-toctou", assignee="worker")
+        tid = created if isinstance(created, str) else created.id
+    finally:
+        conn.close()
+
+    # The race callback: claim the task on a SECOND connection (the real dispatcher path).
+    bag: dict = {}
+
+    def race_claim():
+        c2 = _conn()
+        try:
+            assert kb.claim_task(c2, tid) is not None, "race claim failed"
+            row = c2.execute(
+                "SELECT current_run_id FROM tasks WHERE id = ?", (tid,)).fetchone()
+            bag["raced_run"] = int(row["current_run_id"]) if row and row["current_run_id"] else None
+        finally:
+            c2.close()
+
+    # Wire the RaceConn: the FIRST guard-shaped SELECT fires the race after returning
+    # the pre-claim row, so the guard sees "not running" but the claim is committed
+    # before assign_task reads the row.
+    real = _conn()
+    rc = _RaceConn(real, race=race_claim)
+    payload = mod.BulkTaskBody(
+        ids=[tid], assignee="reviewer", reclaim_first=True, expected_run_ids={})
+    entry: dict = {"id": tid, "ok": True}
+    try:
+        mod._bulk_apply_one(rc, tid, payload, None, entry)
+    finally:
+        rc._real.close()
+
+    # --- The TOCTOU race fired and the guard saw the pre-claim state ---
+    assert rc.race_committed, "race did not fire"
+    assert rc.guard_reads == 1, f"guard reads: {rc.guard_reads}"
+    assert bag.get("raced_run") is not None, "race claim did not produce a run"
+
+    # --- R5: the post-snapshot run is NOT released unbound ---
+    # On the base (pre-R5), reassign_task(reclaim_first=True, expected_run_id=None)
+    # would release the post-snapshot run unbound: entry.ok=True, claim released.
+    # On the successor (post-R5), assign_task catches the claim in its write_txn:
+    # entry.ok=False, claim held, post-snapshot run intact.
+    assert entry["ok"] is False, (
+        f"R5 violation: post-snapshot run was released unbound: {entry}")
+    assert "became running" in entry.get("error", "") or \
+           "run generation" in entry.get("error", ""), \
+        f"unexpected error: {entry.get('error')}"
+
+    # --- The post-snapshot run is intact ---
+    row = _task_row(tid)
+    assert row["status"] == "running", f"task should still be running: {row}"
+    assert row["claim_lock"] is not None, f"claim should be held: {row}"
+    assert row["assignee"] == "worker", f"assignee should be unchanged: {row}"
+    assert row["current_run_id"] == bag["raced_run"], \
+        f"post-snapshot run should be intact: {row} vs raced_run={bag['raced_run']}"
+
+    # --- No 'reclaimed' event: the run was NOT released ---
+    conn = _conn()
+    try:
+        events = [e["kind"] for e in conn.execute(
+            "SELECT kind FROM task_events WHERE task_id = ? AND run_id = ? ORDER BY id",
+            (tid, bag["raced_run"])).fetchall()]
+    finally:
+        conn.close()
+    assert "reclaimed" not in events, f"run should NOT be reclaimed: {events}"
+
+
 # --- concurrency at the boundary ------------------------------------------------------------------
 
 def test_concurrent_stale_vs_current_reclaims(client, app):
