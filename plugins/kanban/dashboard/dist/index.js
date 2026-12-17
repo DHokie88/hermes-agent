@@ -313,6 +313,68 @@
     return `${url}${sep}board=${encodeURIComponent(board)}`;
   }
 
+  // -------------------------------------------------------------------------
+  // Run-generation echo for destructive recovery actions (PO #1543).
+  //
+  // Board and drawer task payloads carry ``current_run_id`` — the run generation
+  // this UI actually rendered. A reclaim / reclaim-reassign must echo THAT
+  // generation as ``expected_run_id`` so the backend's exact-attempt fence
+  // refuses a stale decision instead of acting on a successor run it never saw.
+  // A task with no active run has ``current_run_id`` null/absent: there is no
+  // generation to bind, and a DESTRUCTIVE action must fail closed rather than
+  // send an unbound request that could release or reassign a run the operator
+  // is not looking at. These are pure so the decision is reviewable and testable
+  // independent of the React tree.
+  // -------------------------------------------------------------------------
+  function displayedRunGeneration(task) {
+    const g = task ? task.current_run_id : null;
+    return (typeof g === "number" && isFinite(g) && g > 0) ? g : null;
+  }
+
+  // Decide a single reclaim. Destructive (releases a claim / terminates the
+  // worker), so it is never sent unbound: { ok:true, body } when the displayed
+  // generation is known, { ok:false, reason } when it is not.
+  function planReclaim(task, diagKind) {
+    const g = displayedRunGeneration(task);
+    if (g === null) return { ok: false, reason: "no-generation" };
+    return { ok: true, body: { reason: "recovery action for " + diagKind, expected_run_id: g } };
+  }
+
+  // Decide a single reassign. Only the reclaim_first half is destructive, so
+  // only that path fails closed on a missing generation; a plain reassign stays
+  // unbound (the backend's assign fence still gates it) and carries no
+  // expected_run_id. When the generation is known it is always echoed.
+  function planReassign(task, profile, reclaimFirst, diagKind) {
+    const g = displayedRunGeneration(task);
+    if (reclaimFirst && g === null) return { ok: false, reason: "no-generation" };
+    const body = {
+      profile: profile || null,
+      reclaim_first: !!reclaimFirst,
+      reason: "recovery action for " + diagKind,
+    };
+    if (g !== null) body.expected_run_id = g;
+    return { ok: true, body: body };
+  }
+
+  // Per-selection generation map for the bulk reclaim-reassign path: each
+  // selected task's own displayed ``current_run_id`` (selection-specific, never
+  // a single shared value). Tasks with no active run are omitted — their reclaim
+  // half is a no-op and stays fence-gated — so a stale per-task decision can
+  // never bind a successor.
+  function bulkExpectedRunIds(board, ids) {
+    const map = {};
+    if (!board || !board.columns || !ids || !ids.length) return map;
+    const wanted = new Set(ids);
+    for (const col of board.columns) {
+      for (const tk of (col.tasks || [])) {
+        if (!wanted.has(tk.id)) continue;
+        const g = displayedRunGeneration(tk);
+        if (g !== null) map[tk.id] = g;
+      }
+    }
+    return map;
+  }
+
   // The SDK's Select component fires ``onValueChange(value)`` directly
   // (it's a shadcn-style popup, not a native <select>). Older plugin
   // code calls ``onChange({target: {value}})`` which silently never
@@ -1100,7 +1162,17 @@
       const count = selectedIds.size;
       const run = function () {
         const finalPatch = patch;
-        const body = Object.assign({ ids: Array.from(selectedIds) }, finalPatch);
+        // Reclaim-reassign bulk: echo each selected task's own displayed run
+        // generation so a stale per-task decision refuses THAT task instead of
+        // acting on its successor (PO #1543). Only this path is generation-bound;
+        // the backend ignores expected_run_ids for the other bulk verbs.
+        let bulkPatch = finalPatch;
+        if (finalPatch.assignee !== undefined && finalPatch.reclaim_first) {
+          bulkPatch = Object.assign({}, finalPatch, {
+            expected_run_ids: bulkExpectedRunIds(boardData, Array.from(selectedIds)),
+          });
+        }
+        const body = Object.assign({ ids: Array.from(selectedIds) }, bulkPatch);
         // Optimistic UI for status moves (same pattern as moveSelected).
         if (finalPatch.status) {
           setBoardData(function (b) {
@@ -1157,7 +1229,7 @@
       }).then(function (r) {
         if (r.confirmed) run();
       }).catch(function () { /* cancelled */ });
-    }, [selectedIds, loadBoard, board, t, kanbanDialogs]);
+    }, [selectedIds, loadBoard, board, boardData, t, kanbanDialogs]);
 
     // --- board switching ----------------------------------------------------
     const switchBoard = useCallback(function (nextSlug) {
@@ -1620,12 +1692,20 @@
         return;
       }
       if (action.kind === "reclaim") {
+        // Destructive: echo the displayed run generation, fail closed when the
+        // UI cannot prove one (PO #1543) instead of sending an unbound reclaim.
+        const plan = planReclaim(task, diag.kind);
+        if (!plan.ok) {
+          setMsg({ ok: false, text: tx(t, "reclaimNoGeneration",
+            "Cannot verify this task's run generation — refresh the board before reclaiming.") });
+          return;
+        }
         setBusy(true); setMsg(null);
         const url = withBoard(`${API}/tasks/${encodeURIComponent(task.id)}/reclaim`, boardSlug);
         SDK.fetchJSON(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ reason: `recovery action for ${diag.kind}` }),
+          body: JSON.stringify(plan.body),
         }).then(function () {
           setMsg({ ok: true, text: tx(t, "reclaimedMessage",
             "Reclaimed {id}. Task is back to ready.", { id: task.id }) });
@@ -1640,13 +1720,19 @@
           setMsg({ ok: false, text: tx(t, "pickProfileFirst", "Pick a profile first.") });
           return;
         }
+        // Only the reclaim_first half is destructive, so only it fails closed on
+        // a missing generation (PO #1543); a plain reassign stays unbound and the
+        // backend assign fence still gates it.
+        const reclaimFirst = !!(action.payload && action.payload.reclaim_first);
+        const plan = planReassign(task, reassignProfile, reclaimFirst, diag.kind);
+        if (!plan.ok) {
+          setMsg({ ok: false, text: tx(t, "reassignNoGeneration",
+            "Cannot verify this task's run generation — refresh the board before reclaim-reassign.") });
+          return;
+        }
         setBusy(true); setMsg(null);
         const url = withBoard(`${API}/tasks/${encodeURIComponent(task.id)}/reassign`, boardSlug);
-        const body = {
-          profile: reassignProfile || null,
-          reclaim_first: !!(action.payload && action.payload.reclaim_first),
-          reason: `recovery action for ${diag.kind}`,
-        };
+        const body = plan.body;
         SDK.fetchJSON(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
