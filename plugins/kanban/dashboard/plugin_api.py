@@ -1043,13 +1043,23 @@ def terminate_run_endpoint(run_id: int, payload: TerminateRunBody, board: Option
 
     Closes the gap left by PR #28432, which shipped the read-only sibling endpoints (``/workers/active``,
     ``/runs/{run_id}``, ``/runs/{run_id}/inspect``) but no termination control surface.
+
+    The termination is bound to the REQUESTED generation: ``reclaim_task`` receives
+    ``expected_run_id=run_id`` and refuses when the task's current run is no longer this
+    one, so a stale request for a superseded run cannot reclaim (or terminate) the
+    successor. It also fails closed on a survived worker, unreadable identity or uncertain
+    owner outcome — the same exact-attempt fences as the CLI reclaim.
     """
     with _board_conn(board) as (board, conn):
         r = _require_run(conn, run_id)
         if r.ended_at is not None:
             raise _conflict(f"run {run_id} already ended")
-        if not kanban_db.reclaim_task(conn, r.task_id, reason=payload.reason):
-            raise _conflict(f"cannot terminate run {run_id}: task {r.task_id} is no longer in a reclaimable state")
+        if not kanban_db.reclaim_task(
+            conn, r.task_id, reason=payload.reason, expected_run_id=run_id):
+            raise _conflict(
+                f"cannot terminate run {run_id}: task {r.task_id} is no longer in a "
+                "reclaimable state for that run (superseded, or the earlier attempt is "
+                "not proven over)")
         return {"ok": True, "run_id": run_id, "task_id": r.task_id}
 
 

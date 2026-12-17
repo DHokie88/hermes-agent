@@ -136,9 +136,14 @@ def test_unverified_fingerprint_capture_never_authorizes_a_signal(board, monkeyp
     assert kb.release_stale_claims(conn, signal_fn=sig) == 0
     assert killed == []
     assert kb.get_task(conn, tid).status == "running"
-    # An explicit operator reclaim releases the claim (human override) but still sends nothing.
-    assert kb.reclaim_task(conn, tid, reason="operator", signal_fn=sig) is True
+    # An explicit operator reclaim on an unreadable-identity LIVE worker FAILS CLOSED
+    # (t_09969a29 exact-attempt fencing): it sends nothing AND releases nothing, because
+    # death of the earlier attempt is unproven. There is no human-override release of an
+    # unproven attempt — the claim is held until the worker is provably gone.
+    assert kb.reclaim_task(conn, tid, reason="operator", signal_fn=sig) is False
     assert killed == []
+    _held = conn.execute("SELECT status, claim_lock FROM tasks WHERE id = ?", (tid,)).fetchone()
+    assert _held["status"] == "running" and _held["claim_lock"] is not None  # claim still held
 
     # The process is gone (a dead PID): the row is reclaimed like any dead worker, still no signal.
     tid2 = kb.create_task(conn, title="job2", assignee="worker")

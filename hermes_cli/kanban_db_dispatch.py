@@ -545,6 +545,7 @@ def _defer_reclaim_for_live_worker(
     termination: dict,
     *,
     reason: str,
+    expected_run_id: Optional[int] = None,
 ) -> None:
     """Hold a claim whose worker survived termination instead of releasing it.
 
@@ -552,17 +553,28 @@ def _defer_reclaim_for_live_worker(
     stays ``running`` (no duplicate spawn) and records ``reclaim_deferred``.
     The next tick retries the kill; not spawning a duplicate is what lets the
     throttled worker finally die.
+
+    ``expected_run_id`` binds the defer to the captured generation: when the task has
+    since moved to a successor run the CAS does not match and the defer is a no-op, so
+    a stale decision cannot extend a successor's claim. ``None`` keeps the historical
+    current-run behaviour.
     """
     grace = now + _kb.RECLAIM_DEFER_GRACE_SECONDS
     with _kb.write_txn(conn):
-        cur = conn.execute(
-            "UPDATE tasks SET claim_expires = ? "
-            "WHERE id = ? AND status = 'running' AND claim_lock IS ?",
-            (grace, task_id, claim_lock),
-        )
+        sql = ("UPDATE tasks SET claim_expires = ? "
+               "WHERE id = ? AND status = 'running' AND claim_lock IS ?")
+        params: tuple = (grace, task_id, claim_lock)
+        if expected_run_id is not None:
+            sql += " AND current_run_id IS ?"
+            params = (*params, int(expected_run_id))
+        cur = conn.execute(sql, params)
         if cur.rowcount != 1:
             return
-        run_id = _kb._current_run_id(conn, task_id)
+        run_id = (
+            int(expected_run_id)
+            if expected_run_id is not None
+            else _kb._current_run_id(conn, task_id)
+        )
         if run_id is not None:
             conn.execute("UPDATE task_runs SET claim_expires = ? WHERE id = ?", (grace, run_id))
         payload = {"reason": reason, "claim_lock": claim_lock, "claim_expires_now": grace}
@@ -739,6 +751,7 @@ def detect_stale_running(
 
     rows = conn.execute(
         "SELECT t.id, t.worker_pid, t.worker_started_at, t.last_heartbeat_at, t.claim_lock, "
+        "       t.current_run_id, "
         "       COALESCE(r.started_at, t.started_at) AS active_started_at "
         "FROM tasks t "
         "LEFT JOIN task_runs r ON r.id = t.current_run_id "
@@ -773,6 +786,7 @@ def detect_stale_running(
             _defer_reclaim_for_live_worker(
                 conn, tid, lock, now, termination,
                 reason="heartbeat_stale_worker_alive",
+                expected_run_id=_kb._opt_int(row["current_run_id"]),
             )
             continue
 
@@ -786,8 +800,8 @@ def detect_stale_running(
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
                 "last_heartbeat_at = NULL "
                 "WHERE id = ? AND status = 'running' "
-                "  AND claim_lock IS ?",
-                (retry_status, tid, row["claim_lock"]),
+                "  AND claim_lock IS ? AND current_run_id IS ?",
+                (retry_status, tid, row["claim_lock"], _kb._opt_int(row["current_run_id"])),
             )
             if cur.rowcount != 1:
                 continue

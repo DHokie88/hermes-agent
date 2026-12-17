@@ -2239,19 +2239,35 @@ def goal_run_status(
 
 def heartbeat_claim(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
-    claimer: Optional[str] = None,
+    claimer: Optional[str] = None, expected_run_id: Optional[int] = None,
 ) -> bool:
-    """Extend a running claim; True if we still own it."""
+    """Extend a running claim; True if we still own it.
+
+    ``expected_run_id`` binds the extension to ONE attempt: a stale run-N worker that
+    still holds its old claim must not extend the TTL of a successor run N+1 that has
+    since claimed. With it, the CAS also requires ``current_run_id`` to match and the
+    run row mirrored is the CALLER's run, not whatever ``_current_run_id`` happens to
+    point at. ``None`` (operator/unbound path) keeps the historical current-run mirror.
+    """
     expires = int(time.time()) + _resolve_claim_ttl_seconds(ttl_seconds)
     lock = claimer or _claimer_id()
     with write_txn(conn):
-        cur = conn.execute(
-            "UPDATE tasks SET claim_expires = ? "
-            "WHERE id = ? AND status = 'running' AND claim_lock = ?", (expires, task_id, lock),
-        )
+        sql = ("UPDATE tasks SET claim_expires = ? "
+               "WHERE id = ? AND status = 'running' AND claim_lock = ?")
+        params: tuple = (expires, task_id, lock)
+        if expected_run_id is not None:
+            sql += " AND current_run_id = ?"
+            params = (*params, int(expected_run_id))
+        cur = conn.execute(sql, params)
         if cur.rowcount != 1:
             return False
-        _extend_run_claim(conn, task_id, expires)
+        if expected_run_id is not None:
+            conn.execute(
+                "UPDATE task_runs SET claim_expires = ? WHERE id = ?",
+                (expires, int(expected_run_id)),
+            )
+        else:
+            _extend_run_claim(conn, task_id, expires)
         return True
 
 
@@ -2297,7 +2313,7 @@ def release_stale_claims(
     host_prefix = _host_prefix()
     stale = conn.execute(
         "SELECT id, claim_lock, worker_pid, worker_started_at, claim_expires, last_heartbeat_at, "
-        "       assignee "
+        "       assignee, current_run_id "
         "FROM tasks "
         "WHERE status = 'running' AND claim_expires IS NOT NULL "
         "  AND claim_expires < ?", (now,),
@@ -2325,6 +2341,7 @@ def release_stale_claims(
             _defer_reclaim_for_live_worker(
                 conn, row["id"], row["claim_lock"], now, termination,
                 reason="ttl_expired_worker_alive",
+                expected_run_id=_opt_int(row["current_run_id"]),
             )
             continue
         with write_txn(conn):
@@ -2339,8 +2356,9 @@ def release_stale_claims(
                 "WHERE id = ? AND status = 'running' AND claim_lock IS ? "
                 "AND claim_expires IS NOT NULL AND claim_expires < ? "
                 # A worker that registered its own pid since the SELECT keeps its claim.
-                "AND worker_pid IS ?",
-                (retry_status, row["id"], row["claim_lock"], now, row["worker_pid"]),
+                "AND worker_pid IS ? AND current_run_id IS ?",
+                (retry_status, row["id"], row["claim_lock"], now, row["worker_pid"],
+                 _opt_int(row["current_run_id"])),
             )
             if cur.rowcount != 1:
                 continue
@@ -2394,7 +2412,8 @@ def _record_reclaim(
 def _extend_live_stale_claim(conn: sqlite3.Connection, row: sqlite3.Row, now: int) -> None:
     """TTL-expired claim whose host-local worker is alive: extend instead of
     reclaiming (``claim_extended`` event). CAS on the same expired lock so a
-    concurrent reclaimer wins cleanly."""
+    concurrent reclaimer wins cleanly; the captured ``current_run_id`` is part of the
+    CAS so a stale extend cannot touch a successor run."""
     new_expires = now + _resolve_claim_ttl_seconds()
     with write_txn(conn):
         cur = conn.execute(
@@ -2402,7 +2421,9 @@ def _extend_live_stale_claim(conn: sqlite3.Connection, row: sqlite3.Row, now: in
             "WHERE id = ? AND status = 'running' "
             "  AND claim_lock IS ? "
             "  AND claim_expires IS NOT NULL "
-            "  AND claim_expires < ?", (new_expires, row["id"], row["claim_lock"], now),
+            "  AND claim_expires < ? "
+            "  AND current_run_id IS ?",
+            (new_expires, row["id"], row["claim_lock"], now, _opt_int(row["current_run_id"])),
         )
         if cur.rowcount != 1:
             return
@@ -2423,27 +2444,63 @@ def _extend_live_stale_claim(conn: sqlite3.Connection, row: sqlite3.Row, now: in
 
 def reclaim_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None, signal_fn=None,
+    expected_run_id: Optional[int] = None,
 ) -> bool:
     """Operator reclaim regardless of TTL: release the claim, restore the source
-    phase, reset the failure counter. False when not running."""
+    phase, reset the failure counter. False when not running.
+
+    Fail-closed exact-attempt binding: a reclaim releases ONLY when it can prove the
+    earlier attempt is over. It refuses (returns False, claim held) when an unresolved
+    owner receipt may still be executing this attempt (``owner_reclaim_blocked``), when
+    this host's earlier worker survived termination (``_worker_survived_termination`` —
+    releasing would let a duplicate spawn beside a still-running worker), or when
+    ``expected_run_id`` names a different run than the task's current one (a stale
+    decision must not release a successor). The release CAS is bound to the run read at
+    entry, so a concurrent re-claim between the read and the write is not clobbered.
+    There is no force/override path that releases an unproven attempt.
+    """
     row = conn.execute(
-        "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?", (task_id,),
+        "SELECT status, claim_lock, worker_pid, worker_started_at, current_run_id "
+        "FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
     if not row:
         return False
     if row["status"] != "running" and row["claim_lock"] is None:
         # Nothing to reclaim — already ready / blocked / done.
         return False
+    current_run_id = _opt_int(row["current_run_id"])
+    if expected_run_id is not None and current_run_id != int(expected_run_id):
+        # The decision names a different (successor) run: never release it.
+        return False
+    from hermes_cli.kanban_owner_recovery import (
+        owner_reclaim_blocked, owner_reclaim_blocked_after_kill,
+    )
+    if owner_reclaim_blocked(conn, task_id):
+        # An owner admission may still be executing this attempt and there is no
+        # affirmative proof it ended: hold the claim rather than release it.
+        return False
     prev_lock = row["claim_lock"]
     termination = _terminate_reclaimed_worker(
         row["worker_pid"], prev_lock, signal_fn=signal_fn, started_at=row["worker_started_at"])
+    if _worker_survived_termination(termination):
+        # Our own host-local worker is still alive after the termination attempt
+        # (signalled-and-survived, or an unreadable identity we refused to signal):
+        # releasing would spawn a duplicate beside it. Hold the claim.
+        return False
     with write_txn(conn):
+        # Under the write lock, after the kill wait: an interpreter that bound meanwhile
+        # is invisible to the pid/claim snapshot above (same re-check as the automatic
+        # reclaim paths), so an owner that recovered after the first look keeps its claim.
+        if owner_reclaim_blocked_after_kill(
+            conn, task_id, signalled=bool(termination.get("termination_attempted"))):
+            return False
         retry_status = _retry_status_for_run(conn, task_id)
         cur = conn.execute(
             "UPDATE tasks SET status = ?, claim_lock = NULL, "
             "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
             "WHERE id = ? AND status IN ('running', 'ready', 'blocked') "
-            "AND claim_lock IS ?", (retry_status, task_id, prev_lock),
+            "AND claim_lock IS ? AND current_run_id IS ?",
+            (retry_status, task_id, prev_lock, current_run_id),
         )
         if cur.rowcount != 1:
             return False
@@ -2457,15 +2514,38 @@ def reclaim_task(
     return True
 
 
+def _running_claim_present(conn: sqlite3.Connection, task_id: str) -> bool:
+    """True when the task is still ``running`` under a non-NULL claim — the state a
+    REFUSED (not released) reclaim leaves behind. Distinct from "nothing to reclaim":
+    a task that was never running has no claim, so this is False and a reassign falls
+    through to the assign."""
+    row = conn.execute(
+        "SELECT status, claim_lock FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    return row is not None and row["status"] == "running" and row["claim_lock"] is not None
+
+
 def reassign_task(
     conn: sqlite3.Connection, task_id: str, profile: Optional[str], *, reclaim_first: bool = False,
-    reason: Optional[str] = None,
+    reason: Optional[str] = None, expected_run_id: Optional[int] = None,
 ) -> bool:
     """Reassign (None unassigns); a running task is refused unless
-    ``reclaim_first`` releases its claim — the "this profile's model is broken" path."""
+    ``reclaim_first`` releases its claim — the "this profile's model is broken" path.
+
+    A reclaim that cannot prove the earlier attempt is over (survived worker, unreadable
+    identity, uncertain owner, or a stale ``expected_run_id``) is a REFUSAL, not a licence
+    to assign: we do not reassign over a claim we could not safely release, because that
+    would act on — or spawn a duplicate beside — the very attempt still in flight. A task
+    that was never running (nothing to reclaim) is not a refusal and falls through to the
+    assign. ``expected_run_id`` binds the reclaim to one attempt.
+    """
     if reclaim_first:
         # Safe to call even if nothing to reclaim.
-        reclaim_task(conn, task_id, reason=reason or "reassign")
+        reclaim_task(conn, task_id, reason=reason or "reassign", expected_run_id=expected_run_id)
+        # Honour a refused reclaim: a task STILL running under a claim after the reclaim
+        # attempt was not proven over (or the generation was stale) — do not assign over
+        # a live claim. A released claim, or a task never running, leaves no claim here.
+        if _running_claim_present(conn, task_id):
+            return False
     # assign_task handles its own txn + the still-running guard.
     try:
         return assign_task(conn, task_id, profile)
