@@ -635,7 +635,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
     rows = conn.execute(
         "SELECT t.id, t.worker_pid, t.worker_started_at, "
         "       COALESCE(r.started_at, t.started_at) AS active_started_at, "
-        "       t.max_runtime_seconds, t.claim_lock "
+        "       t.max_runtime_seconds, t.claim_lock, t.current_run_id "
         "FROM tasks t "
         "LEFT JOIN task_runs r ON r.id = t.current_run_id "
         "WHERE t.status = 'running' AND t.max_runtime_seconds IS NOT NULL "
@@ -690,8 +690,12 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
                 "last_heartbeat_at = NULL "
                 "WHERE id = ? AND status = 'running' "
-                "  AND worker_pid = ? AND claim_lock IS ?",
-                (retry_status, tid, pid, row["claim_lock"]),
+                # Generation bound: the timeout decision releases ONLY the run it was
+                # computed against. ``claim_lock`` (host:pid) is constant across runs on
+                # one host and a worker pid can be recycled, so without this predicate a
+                # stale decision could match — and release — a successor's claim.
+                "  AND worker_pid = ? AND claim_lock IS ? AND current_run_id IS ?",
+                (retry_status, tid, pid, row["claim_lock"], _kb._opt_int(row["current_run_id"])),
             )
             if cur.rowcount == 1:
                 payload = {
@@ -845,7 +849,8 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
     now = int(time.time())
     reconciled: list[str] = []
     rows = conn.execute(
-        "SELECT id, claim_lock, claim_expires, worker_pid, worker_started_at FROM tasks "
+        "SELECT id, claim_lock, claim_expires, worker_pid, worker_started_at, current_run_id "
+        "FROM tasks "
         "WHERE status = 'running' "
         "  AND (claim_lock IS NULL OR claim_expires IS NULL)"
     ).fetchall()
@@ -870,8 +875,13 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
                 "last_heartbeat_at = NULL "
                 "WHERE id = ? AND status = 'running' "
-                "  AND claim_lock IS ? AND claim_expires IS ?",
-                (tid, row["claim_lock"], row["claim_expires"]),
+                # Generation bound: the requeue releases ONLY the run detected as orphaned.
+                # The read happens outside the write txn, and a claim repair in between
+                # rewrites ``claim_lock``/``claim_expires`` — the captured generation makes
+                # the binding explicit and uniform with every other release CAS here.
+                "  AND claim_lock IS ? AND claim_expires IS ? AND current_run_id IS ?",
+                (tid, row["claim_lock"], row["claim_expires"],
+                 _kb._opt_int(row["current_run_id"])),
             )
             if cur.rowcount != 1:
                 continue
@@ -1148,7 +1158,8 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
     sweep = _CrashSweep()
     with _kb.write_txn(conn):
         rows = conn.execute(
-            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee "
+            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee, "
+            "       current_run_id "
             "FROM tasks "
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
@@ -1181,8 +1192,14 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
                 "WHERE id = ? AND status = 'running' "
-                "  AND worker_pid = ? AND claim_lock IS ?",
-                (retry_status, row["id"], pid, row["claim_lock"]),
+                # Generation bound: uniform with every other release CAS here. This sweep
+                # is transaction-atomic (SELECT and CAS share one write lock), so the
+                # captured generation always matches today; the predicate makes the
+                # binding explicit and keeps a future refactor that moves the read out of
+                # the txn from reintroducing a stale-release window.
+                "  AND worker_pid = ? AND claim_lock IS ? AND current_run_id IS ?",
+                (retry_status, row["id"], pid, row["claim_lock"],
+                 _kb._opt_int(row["current_run_id"])),
             )
             if cur.rowcount != 1:
                 continue

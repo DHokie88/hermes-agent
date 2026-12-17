@@ -614,6 +614,12 @@ class BulkTaskBody(BaseModel):
     summary: Optional[str] = None
     metadata: Optional[dict] = None
     reclaim_first: bool = False
+    # Requested-run generation per task for the reclaim-reassign path: task_id -> the
+    # ``current_run_id`` the client rendered (board task payloads already carry it). An
+    # entry naming a superseded run refuses THAT task's reclaim-reassign (recorded as a
+    # per-id refusal); ids absent from the map stay unbound and are gated by the shared
+    # fail-closed reclaim fences. A stale generation is never a licence to assign.
+    expected_run_ids: Optional[dict[str, int]] = None
     # Same semantics as UpdateTaskBody.
     model_override: Optional[str] = None
     provider_override: Optional[str] = None
@@ -891,10 +897,19 @@ def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str],
             entry.update(ok=False, error=_open_parent_refusal(conn, tid, s) or f"transition to {s!r} refused")
     if payload.assignee is not None:
         try:
-            ok = (kanban_db.reassign_task(conn, tid, payload.assignee or None, reclaim_first=True) if payload.reclaim_first
-                  else kanban_db.assign_task(conn, tid, payload.assignee or None))
+            if payload.reclaim_first:
+                # Generation carried per task: a stale ``expected_run_ids`` entry refuses
+                # this task's reclaim-reassign instead of acting on its current run.
+                ok = kanban_db.reassign_task(
+                    conn, tid, payload.assignee or None, reclaim_first=True,
+                    expected_run_id=(payload.expected_run_ids or {}).get(tid))
+            else:
+                ok = kanban_db.assign_task(conn, tid, payload.assignee or None)
             if not ok:
-                entry.update(ok=False, error="assign refused")
+                entry.update(ok=False, error=(
+                    "reassign refused: the reclaim did not prove the earlier attempt over "
+                    "(stale expected_run_ids entry or a live claim)"
+                    if payload.reclaim_first else "assign refused"))
         except RuntimeError as e:
             entry.update(ok=False, error=str(e))
     if payload.priority is not None:
@@ -1067,15 +1082,31 @@ def terminate_run_endpoint(run_id: int, payload: TerminateRunBody, board: Option
 
 class ReclaimBody(BaseModel):
     reason: Optional[str] = None
+    # Requested-run generation: the ``current_run_id`` the client rendered (board task
+    # payloads already carry it per task). When present, a request naming a superseded
+    # run FAILS CLOSED (409) instead of acting on the task's current run. Omitted keeps
+    # the unbound contract: the fail-closed survival/owner fences still gate the release.
+    expected_run_id: Optional[int] = None
 
 
 @router.post("/tasks/{task_id}/reclaim")
 def reclaim_task_endpoint(task_id: str, payload: ReclaimBody, board: Optional[str] = Query(None)):
     """Release an active worker claim without waiting for the claim TTL
-    (``hermes kanban reclaim <task_id> --reason ...``)."""
+    (``hermes kanban reclaim <task_id> --reason ...``).
+
+    Exact-attempt fencing: ``expected_run_id`` binds the release to the run the client
+    rendered; a stale request 409s and leaves a successor untouched. Omitted (unbound)
+    requests are gated by the same fail-closed survival/owner fences at the db layer.
+    There is no force/override path.
+    """
     with _board_conn(board) as (board, conn):
-        if not kanban_db.reclaim_task(conn, task_id, reason=payload.reason):
-            raise _conflict(f"cannot reclaim {task_id}: not in a claimable state (not running, or unknown id)")
+        if not kanban_db.reclaim_task(
+            conn, task_id, reason=payload.reason,
+            expected_run_id=payload.expected_run_id):
+            raise _conflict(
+                f"cannot reclaim {task_id}: not in a reclaimable state for the requested "
+                "run (not running, unknown id, superseded generation, or the earlier "
+                "attempt is not proven over)")
         return {"ok": True, "task_id": task_id}
 
 
@@ -1098,19 +1129,28 @@ class ReassignBody(BaseModel):
     profile: Optional[str] = None  # "" or None = unassign
     reclaim_first: bool = False
     reason: Optional[str] = None
+    # See ReclaimBody.expected_run_id: binds the reclaim half to the run the client
+    # rendered; a stale request refuses instead of assigning over a successor.
+    expected_run_id: Optional[int] = None
 
 
 @router.post("/tasks/{task_id}/reassign")
 def reassign_task_endpoint(task_id: str, payload: ReassignBody, board: Optional[str] = Query(None)):
     """Reassign to another profile, optionally reclaiming first
-    (``hermes kanban reassign <task_id> <profile> [--reclaim]``)."""
+    (``hermes kanban reassign <task_id> <profile> [--reclaim]``).
+
+    A refused reclaim (survived worker, unreadable identity, uncertain owner outcome, or
+    a stale ``expected_run_id``) is a 409, never an assignment over a live claim.
+    """
     with _board_conn(board) as (board, conn):
         ok = kanban_db.reassign_task(
-            conn, task_id, payload.profile or None, reclaim_first=bool(payload.reclaim_first), reason=payload.reason)
+            conn, task_id, payload.profile or None, reclaim_first=bool(payload.reclaim_first),
+            reason=payload.reason, expected_run_id=payload.expected_run_id)
         if not ok:
             raise _conflict(
-                f"cannot reassign {task_id}: unknown id, or still "
-                "running (pass reclaim_first=true to release the claim first)")
+                f"cannot reassign {task_id}: unknown id, still running (pass reclaim_first=true "
+                "to release the claim first), or the reclaim did not prove the earlier attempt "
+                "over (stale expected_run_id or a live claim)")
         return {"ok": True, "task_id": task_id, "assignee": payload.profile or None}
 
 

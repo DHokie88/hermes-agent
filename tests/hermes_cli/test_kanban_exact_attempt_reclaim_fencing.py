@@ -20,6 +20,7 @@ is no force/override path. Disposable HOME/board/process fixtures only — no li
 from __future__ import annotations
 
 import os
+import signal
 import time
 
 import pytest
@@ -241,3 +242,152 @@ def test_heartbeat_claim_unbound_still_extends_current_run(board):
     assert kb.heartbeat_claim(conn, tid, claimer=lock) is True
     assert conn.execute(
         "SELECT claim_expires FROM tasks WHERE id = ?", (tid,)).fetchone()["claim_expires"] > base_expires
+
+
+# --- automatic recovery callers: the generation is bound at detection time (t_924a4363) -------
+
+def _max_runtime_task(conn, slug: str, *, pid: int, limit: int = 0):
+    """A claimed task under ``pid`` whose ``max_runtime_seconds`` has already elapsed."""
+    tid = _claimed(conn, slug, pid=pid, fingerprint=kbd.UNVERIFIED_WORKER_FINGERPRINT)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET max_runtime_seconds = ? WHERE id = ?", (limit, tid))
+    conn.commit()
+    return tid
+
+
+def test_enforce_max_runtime_confirmed_dead_releases(board):
+    """Positive control: an elapsed-runtime task whose worker is provably gone IS timed out
+    and requeued — the generation binding must not break the legitimate path."""
+    conn = board
+    tid = _max_runtime_task(conn, "t_maxrt_dead", pid=_absent_pid())
+    run_n = _run_id(conn, tid)
+    assert kbd.enforce_max_runtime(conn, signal_fn=lambda pid, s: None) == [tid]
+    st = _state(conn, tid)
+    assert st["status"] in ("ready", "review", "blocked") and st["claim_lock"] is None
+    run = conn.execute(
+        "SELECT outcome, ended_at FROM task_runs WHERE id = ?", (run_n,)).fetchone()
+    assert run["outcome"] == "timed_out" and run["ended_at"] is not None
+
+
+def test_enforce_max_runtime_stale_generation_leaves_successor(board):
+    """The timeout decision releases ONLY the run it was computed against. A concurrent
+    recovery decision lands during the kill wait and a successor claims — under the SAME
+    pid number (the reuse shape that makes ``worker_pid``+``claim_lock`` CAS insufficient,
+    because ``claim_lock`` is host:pid and constant across runs on one host). The stale
+    timeout must NOT release the successor: no timed_out bookkeeping, claim held."""
+    conn = board
+    dead_pid = _absent_pid()
+    tid = _max_runtime_task(conn, "t_maxrt_stale", pid=dead_pid)
+    run_n = _run_id(conn, tid)
+    signalled: list = []
+    successor: dict = {}
+
+    def interleave(pid, sig):
+        signalled.append((pid, sig))
+        # A concurrent recovery decision during the kill wait: the orphan is reclaimed and
+        # a successor claims, its worker recorded under the same pid number (reuse shape).
+        assert kb.reclaim_task(conn, tid, reason="concurrent") is True
+        assert kb.claim_task(conn, tid) is not None
+        kbd._set_worker_pid(conn, tid, dead_pid)
+        successor["run_id"] = _run_id(conn, tid)
+
+    assert kbd.enforce_max_runtime(conn, signal_fn=interleave) == []
+    # The elapsed worker WAS signalled (that part is correct and unchanged)...
+    assert signalled == [(dead_pid, signal.SIGTERM)]
+    # ...but the release was fenced: the successor's claim survives untouched.
+    st = _state(conn, tid)
+    assert st["status"] == "running" and st["claim_lock"] is not None
+    assert st["current_run_id"] == successor["run_id"] != run_n
+
+
+def test_reconcile_orphaned_running_confirmed_orphan_requeued(board):
+    """Positive control: a running card with broken claim bookkeeping and a provably dead
+    worker IS requeued to ready."""
+    conn = board
+    tid = _claimed(conn, "t_orphan_ok", pid=_absent_pid(),
+                   fingerprint=kbd.UNVERIFIED_WORKER_FINGERPRINT)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET claim_expires = NULL WHERE id = ?", (tid,))
+    conn.commit()
+    assert kbd.reconcile_orphaned_running(conn) == [tid]
+    st = _state(conn, tid)
+    assert st["status"] == "ready" and st["claim_lock"] is None
+
+
+def test_reconcile_orphaned_running_concurrent_reclaim_leaves_successor(board, monkeypatch):
+    """A concurrent recovery decision lands during reconcile's read-then-write window and a
+    successor claims: the pass must leave the successor's claim untouched. (The claim
+    repair itself already rewrites ``claim_expires``, which the CAS rejects; the captured
+    generation is the second, explicit layer — this test pins the successor-intact
+    property of the window.)"""
+    conn = board
+    dead_pid = _absent_pid()
+    tid = _claimed(conn, "t_orphan_race", pid=dead_pid,
+                   fingerprint=kbd.UNVERIFIED_WORKER_FINGERPRINT)
+    run_n = _run_id(conn, tid)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET claim_expires = NULL WHERE id = ?", (tid,))
+    conn.commit()
+
+    fired: list = []
+    real_blocked = kanban_owner_recovery.owner_reclaim_blocked
+
+    def interleaved_gate(conn_, tid_, **kw):
+        if tid_ == tid and not fired:
+            fired.append(True)
+            # Repair + successor claim inside the window (dead worker: nothing signalled).
+            assert kb.reclaim_task(conn_, tid_, reason="concurrent") is True
+            assert kb.claim_task(conn_, tid_) is not None
+            kbd._set_worker_pid(conn_, tid_, dead_pid)
+        return real_blocked(conn_, tid_, **kw)
+
+    monkeypatch.setattr(kanban_owner_recovery, "owner_reclaim_blocked", interleaved_gate)
+    assert kbd.reconcile_orphaned_running(conn) == []  # superseded mid-pass: nothing requeued
+    assert fired == [True]
+    st = _state(conn, tid)
+    assert st["status"] == "running" and st["claim_lock"] is not None  # successor claim held
+    assert _run_id(conn, tid) != run_n
+
+
+# --- reassign's two-transaction window: the interleaving ends in a safe refusal ---------------
+
+def test_reassign_refuses_when_successor_claims_in_the_window(board):
+    """reclaim(txn1) -> assign(txn2) is not one transaction. When a successor claims in
+    the window, the assign half's under-lock still-running guard turns the interleaving
+    into a refusal: no assignment over the successor's claim, successor untouched."""
+    conn = board
+    tid = _claimed(conn, "t_window", pid=_absent_pid(),
+                   fingerprint=kbd.UNVERIFIED_WORKER_FINGERPRINT)
+    run_n = _run_id(conn, tid)
+    # Txn 1: the releasing reclaim — the earlier attempt is proven over (dead worker).
+    assert kb.reclaim_task(conn, tid, reason="window", expected_run_id=run_n) is True
+    # The window: a successor claims before the assign half runs.
+    assert kb.claim_task(conn, tid) is not None
+    run_n1 = _run_id(conn, tid)
+    assert run_n1 != run_n
+    # Txn 2: the assign half — refused by assign_task's guard, not a clobber.
+    assert kb.reassign_task(conn, tid, "other-profile", reclaim_first=False) is False
+    row = conn.execute(
+        "SELECT assignee, status, claim_lock FROM tasks WHERE id = ?", (tid,)).fetchone()
+    assert row["assignee"] == "worker"  # not reassigned over the successor
+    assert row["status"] == "running" and row["claim_lock"] is not None
+    assert _run_id(conn, tid) == run_n1
+
+
+def test_reassign_stale_generation_refuses_without_touching_successor(board):
+    """A reclaim-first reassign naming a superseded run refuses at the reclaim half and
+    leaves the successor's claim and assignee untouched."""
+    conn = board
+    tid = _claimed(conn, "t_reassign_stale", pid=_absent_pid(),
+                   fingerprint=kbd.UNVERIFIED_WORKER_FINGERPRINT)
+    run_n = _run_id(conn, tid)
+    assert kb.reclaim_task(conn, tid, reason="first", expected_run_id=run_n) is True
+    assert kb.claim_task(conn, tid) is not None  # successor run
+    run_n1 = _run_id(conn, tid)
+    assert kb.reassign_task(conn, tid, "other-profile", reclaim_first=True,
+                            expected_run_id=run_n) is False
+    row = conn.execute(
+        "SELECT assignee, status, claim_lock FROM tasks WHERE id = ?", (tid,)).fetchone()
+    assert row["assignee"] == "worker"
+    assert row["status"] == "running" and row["claim_lock"] is not None
+    assert _run_id(conn, tid) == run_n1

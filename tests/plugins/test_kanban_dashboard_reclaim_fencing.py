@@ -1,0 +1,373 @@
+"""Dashboard HTTP-boundary regressions: requested-run generation on reclaim/reassign.
+
+Regression surface for t_924a4363 (PO renewed disposition on sole acceptance t_57be33ff
+#1517, priority 1: carry the requested-run generation end-to-end through the dashboard
+single/bulk reclaim-reassign; stale requests fail closed). Predecessor 2717078 fenced the
+db layer (``reclaim_task``/``reassign_task`` ``expected_run_id``) but the dashboard bodies
+carried no generation and had no HTTP-layer test — a stale dashboard decision on a
+superseded run view could still act on the task's CURRENT run.
+
+These drive the ACTUAL endpoint callables over the HTTP boundary: fastapi/starlette
+TestClient for the matrix, plus one real uvicorn server on a loopback ephemeral port for
+the wire-level contract (concurrent stale-vs-current requests included). Disposable
+HERMES_HOME/board fixtures only: no live board, no real signals (dead-worker fixtures use
+provably absent pids; the surviving-worker fixture uses an UNVERIFIED fingerprint, which
+the fence refuses to signal), no live writes. There is no force/override path.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import socket
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_db_dispatch as kbd
+from tests.waiting import wait_until
+
+RECLAIM = "/api/plugins/kanban/tasks/{tid}/reclaim"
+REASSIGN = "/api/plugins/kanban/tasks/{tid}/reassign"
+BULK = "/api/plugins/kanban/tasks/bulk"
+
+
+def _load_plugin_router():
+    repo_root = Path(__file__).resolve().parents[2]
+    plugin_file = repo_root / "plugins" / "kanban" / "dashboard" / "plugin_api.py"
+    assert plugin_file.exists(), f"plugin file missing: {plugin_file}"
+    spec = importlib.util.spec_from_file_location(
+        "hermes_kanban_dashboard_reclaim_fencing_test", plugin_file)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod.router
+
+
+@pytest.fixture
+def kanban_home(tmp_path, monkeypatch):
+    """Isolated HERMES_HOME with an empty board (same shape as the dashboard tests)."""
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    kb.init_db()
+    return home
+
+
+@pytest.fixture
+def app(kanban_home):
+    application = FastAPI()
+    application.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
+    return application
+
+
+@pytest.fixture
+def client(app):
+    return TestClient(app)
+
+
+# --- fixtures/ helpers ------------------------------------------------------------------------
+
+def _absent_pid(base: int = 3_700_000) -> int:
+    """A pid that provably does not exist on this host (confirmed-dead worker fixture)."""
+    import psutil
+    pid = base
+    while psutil.pid_exists(pid):
+        pid += 1
+    return pid
+
+
+def _conn():
+    return kbc.connect()
+
+
+def _run_id(conn, tid):
+    row = conn.execute(
+        "SELECT current_run_id FROM tasks WHERE id = ?", (tid,)).fetchone()
+    return int(row["current_run_id"]) if row and row["current_run_id"] else None
+
+
+def _task_row(tid):
+    conn = _conn()
+    try:
+        return dict(conn.execute(
+            "SELECT status, claim_lock, assignee, current_run_id, worker_pid "
+            "FROM tasks WHERE id = ?", (tid,)).fetchone())
+    finally:
+        conn.close()
+
+
+def _running_with_pid(title: str, pid: int, *, fingerprint=None):
+    """Create + claim a task through the real claim path under ``pid``.
+
+    Returns ``(task_id, run_id)``. ``fingerprint`` overrides the spawn fingerprint (the
+    UNVERIFIED marker is how a live-unreadable worker is modelled: the fence refuses to
+    signal it, so no real signal can ever be attempted).
+    """
+    conn = _conn()
+    try:
+        created = kb.create_task(conn, title=title, assignee="worker")
+        tid = created if isinstance(created, str) else created.id
+        assert kb.claim_task(conn, tid) is not None
+        kbd._set_worker_pid(conn, tid, pid)
+        if fingerprint is not None:
+            with kb.write_txn(conn):
+                conn.execute("UPDATE tasks SET worker_started_at = ? WHERE id = ?",
+                             (fingerprint, tid))
+                conn.execute("UPDATE task_runs SET worker_started_at = ? WHERE id = ?",
+                             (fingerprint, _run_id(conn, tid)))
+            conn.commit()
+        return tid, _run_id(conn, tid)
+    finally:
+        conn.close()
+
+
+def _running_with_dead_worker(title: str):
+    """A confirmed-dead worker under the task: returns ``(task_id, run_id, dead_pid)``."""
+    dead = _absent_pid()
+    tid, run_id = _running_with_pid(title, dead)
+    return tid, run_id, dead
+
+
+def _claim_successor(tid: str) -> int:
+    """Claim a successor run over the just-released task; return its run id.
+
+    The caller has already released the earlier run through the endpoint under test, so
+    the task sits at its retry status with no claim — ``claim_task`` is the real
+    admission path a successor takes. Returns the superseded/current generation pair's
+    CURRENT member; the stale request names the run captured BEFORE the release.
+    """
+    conn = _conn()
+    try:
+        assert kb.claim_task(conn, tid) is not None
+        kbd._set_worker_pid(conn, tid, _absent_pid())
+        run_n1 = _run_id(conn, tid)
+        assert run_n1 is not None
+        return run_n1
+    finally:
+        conn.close()
+
+
+# --- single reclaim: confirmed-death control, stale refusal, unbound contract ------------------
+
+def test_reclaim_confirmed_dead_success_control(client):
+    """Positive control at the HTTP boundary: a generation-bound reclaim over a
+    confirmed-dead worker succeeds and releases the claim."""
+    tid, run_id, _dead = _running_with_dead_worker("dead-control")
+    r = client.post(RECLAIM.format(tid=tid),
+                    json={"reason": "control", "expected_run_id": run_id})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"ok": True, "task_id": tid}
+    row = _task_row(tid)
+    assert row["status"] in ("ready", "review", "blocked") and row["claim_lock"] is None
+
+
+def test_reclaim_stale_generation_409s_and_leaves_successor_intact(client):
+    """The PO gap: a stale dashboard decision on a superseded run view must NOT act on the
+    task's current run. 409, successor claim untouched; the current generation proceeds —
+    proving the 409 is the generation fence, not a blanket refusal."""
+    tid, run_n, _dead = _running_with_dead_worker("stale-gen")
+    r = client.post(RECLAIM.format(tid=tid),
+                    json={"reason": "first", "expected_run_id": run_n})
+    assert r.status_code == 200, r.text
+    run_n1 = _claim_successor(tid)
+
+    r = client.post(RECLAIM.format(tid=tid),
+                    json={"reason": "stale", "expected_run_id": run_n})
+    assert r.status_code == 409, r.text
+    row = _task_row(tid)
+    assert row["status"] == "running" and row["claim_lock"] is not None
+    assert row["current_run_id"] == run_n1
+
+    r = client.post(RECLAIM.format(tid=tid),
+                    json={"reason": "current", "expected_run_id": run_n1})
+    assert r.status_code == 200, r.text
+    assert _task_row(tid)["claim_lock"] is None
+
+
+def test_reclaim_unbound_request_dead_worker_releases(client):
+    """Omitted ``expected_run_id`` keeps the unbound contract (backward compatible): the
+    db-layer survival/owner fences still gate; a confirmed-dead worker releases."""
+    tid, _run_id, _dead = _running_with_dead_worker("unbound")
+    r = client.post(RECLAIM.format(tid=tid), json={"reason": "unbound"})
+    assert r.status_code == 200, r.text
+    assert _task_row(tid)["claim_lock"] is None
+
+
+def test_reclaim_unbound_live_unreadable_worker_409s(client):
+    """Fail closed at the HTTP boundary: a LIVE worker under an UNVERIFIED fingerprint is
+    an unreadable identity — death unproven — so an unbound reclaim 409s and holds the
+    claim. The UNVERIFIED fence refuses to signal, so no real signal is attempted."""
+    tid, _run_id = _running_with_pid(
+        "survivor", os.getpid(), fingerprint=kbd.UNVERIFIED_WORKER_FINGERPRINT)
+    r = client.post(RECLAIM.format(tid=tid), json={"reason": "x"})
+    assert r.status_code == 409, r.text
+    row = _task_row(tid)
+    assert row["status"] == "running" and row["claim_lock"] is not None  # claim held
+
+
+# --- single reassign: stale refusal, confirmed-death control ------------------------------------
+
+def test_reassign_stale_generation_409s_and_leaves_successor_intact(client):
+    tid, run_n, _dead = _running_with_dead_worker("reassign-stale")
+    r = client.post(RECLAIM.format(tid=tid),
+                    json={"reason": "first", "expected_run_id": run_n})
+    assert r.status_code == 200, r.text
+    run_n1 = _claim_successor(tid)
+
+    r = client.post(REASSIGN.format(tid=tid),
+                    json={"profile": "other", "reclaim_first": True,
+                          "expected_run_id": run_n})
+    assert r.status_code == 409, r.text
+    row = _task_row(tid)
+    assert row["assignee"] == "worker"  # not reassigned over the successor
+    assert row["status"] == "running" and row["claim_lock"] is not None
+    assert row["current_run_id"] == run_n1
+
+
+def test_reassign_reclaim_first_confirmed_dead_reassigns(client):
+    tid, run_id, _dead = _running_with_dead_worker("reassign-ok")
+    r = client.post(REASSIGN.format(tid=tid),
+                    json={"profile": "other", "reclaim_first": True,
+                          "expected_run_id": run_id})
+    assert r.status_code == 200, r.text
+    assert r.json()["assignee"] == "other"
+    row = _task_row(tid)
+    assert row["assignee"] == "other" and row["claim_lock"] is None
+
+
+# --- bulk reclaim-reassign: per-id generation map ------------------------------------------------
+
+def test_bulk_reclaim_first_mixed_generations(client):
+    """A stale ``expected_run_ids`` entry refuses THAT task's reclaim-reassign (per-id
+    refusal recorded in the results); the current entry proceeds. Siblings are independent."""
+    a, run_a, _dead = _running_with_dead_worker("bulk-a")
+    b, run_b, _dead = _running_with_dead_worker("bulk-b")
+    r = client.post(BULK, json={
+        "ids": [a, b], "assignee": "new", "reclaim_first": True,
+        "expected_run_ids": {a: run_a + 999, b: run_b}})
+    assert r.status_code == 200, r.text
+    results = {e["id"]: e for e in r.json()["results"]}
+    assert results[a]["ok"] is False  # stale entry refused for that task only
+    assert results[b]["ok"] is True   # current entry proceeds
+    ra, rb = _task_row(a), _task_row(b)
+    assert ra["assignee"] == "worker" and ra["status"] == "running"
+    assert ra["claim_lock"] is not None  # the stale refusal left the claim held
+    assert rb["assignee"] == "new" and rb["claim_lock"] is None
+
+
+def test_bulk_reclaim_first_unbound_still_works(client):
+    """No generation map: the unbound bulk contract is unchanged (fences still gate)."""
+    a, _r1, _d1 = _running_with_dead_worker("bulk-u1")
+    b, _r2, _d2 = _running_with_dead_worker("bulk-u2")
+    r = client.post(BULK, json={"ids": [a, b], "assignee": "new", "reclaim_first": True})
+    assert r.status_code == 200, r.text
+    assert all(e["ok"] for e in r.json()["results"])
+    for tid in (a, b):
+        row = _task_row(tid)
+        assert row["assignee"] == "new" and row["claim_lock"] is None
+
+
+# --- concurrency at the boundary ------------------------------------------------------------------
+
+def test_concurrent_stale_vs_current_reclaims(client, app):
+    """Concurrent requests: stale-generation requests ALWAYS 409 — either the generation
+    mismatch, or (if the current request released first) nothing left to reclaim. The
+    current-generation request succeeds. Whatever order the threads land in, no stale
+    request can act on the task."""
+    tid, run_n, _dead = _running_with_dead_worker("race")
+    r = client.post(RECLAIM.format(tid=tid),
+                    json={"reason": "first", "expected_run_id": run_n})
+    assert r.status_code == 200, r.text
+    run_n1 = _claim_successor(tid)
+
+    outcomes: dict = {}
+
+    def fire(label: str, body: dict) -> None:
+        with TestClient(app) as c:
+            outcomes[label] = c.post(
+                RECLAIM.format(tid=tid), json=body).status_code
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futures = [pool.submit(
+            fire, f"stale-{i}", {"reason": "stale", "expected_run_id": run_n})
+            for i in range(4)]
+        futures.append(pool.submit(
+            fire, "current", {"reason": "current", "expected_run_id": run_n1}))
+        for f in futures:
+            f.result(timeout=60)
+
+    assert all(code == 409 for label, code in outcomes.items() if label.startswith("stale"))
+    assert outcomes["current"] == 200
+    row = _task_row(tid)
+    assert row["claim_lock"] is None
+    assert row["status"] in ("ready", "review", "blocked")
+
+
+# --- the full HTTP boundary: a real server on a real socket ---------------------------------------
+
+def test_reclaim_and_stale_over_real_http_socket(kanban_home):
+    """A real uvicorn server on a loopback ephemeral port, real sockets and real HTTP —
+    the generation contract over the wire (closes the prior review's stated limit: "no
+    full HTTP-server boundary run")."""
+    import httpx
+    import uvicorn
+
+    application = FastAPI()
+    application.include_router(_load_plugin_router(), prefix="/api/plugins/kanban")
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+
+    server = uvicorn.Server(uvicorn.Config(
+        application, host="127.0.0.1", port=port,
+        log_level="warning", lifespan="off"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{port}/api/plugins/kanban"
+
+        def _answering() -> bool:
+            try:
+                with httpx.Client(timeout=2.0) as http:
+                    return http.get(f"{base}/board").status_code == 200
+            except httpx.TransportError:
+                return False
+
+        wait_until(_answering, timeout=30,
+                   what="the dashboard to answer on the loopback socket")
+
+        tid, run_n, _dead = _running_with_dead_worker("socket")
+        with httpx.Client(timeout=15.0) as http:
+            r = http.post(f"{base}/tasks/{tid}/reclaim",
+                          json={"reason": "control", "expected_run_id": run_n})
+            assert r.status_code == 200, r.text
+            run_n1 = _claim_successor(tid)
+            r = http.post(f"{base}/tasks/{tid}/reclaim",
+                          json={"reason": "stale", "expected_run_id": run_n})
+            assert r.status_code == 409, r.text
+            row = _task_row(tid)
+            assert row["status"] == "running" and row["claim_lock"] is not None
+            r = http.post(f"{base}/tasks/{tid}/reassign",
+                          json={"profile": "other", "reclaim_first": True,
+                                "expected_run_id": run_n1})
+            assert r.status_code == 200, r.text
+            row = _task_row(tid)
+            assert row["assignee"] == "other" and row["claim_lock"] is None
+    finally:
+        server.should_exit = True
+        thread.join(timeout=15)
+        assert not thread.is_alive(), "uvicorn server did not shut down"
