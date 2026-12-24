@@ -95,6 +95,27 @@ def check_respawn_guard(
     ended_at = _kb._to_epoch(latest_run["ended_at"]) if infrastructure else None
     if rl_cooldown > 0 and ended_at is not None and (now - ended_at) < rl_cooldown:
         return "infrastructure_cooldown"
+    # Transport failure cooldown: a transport failure (endpoint unreachable) should
+    # be spaced like a rate-limit wall, but with a shorter cooldown since transport
+    # issues may resolve faster than quota windows. The failure breaker handles
+    # persistent transport failures (counts toward consecutive_failures), but this
+    # cooldown only prevents rapid re-spawning between dispatcher ticks.
+    #
+    # F2 (Critic t_d81754de probe3): the cooldown NEVER outranks a safety verdict.
+    # Within the window it holds (``transport_cooldown``); once elapsed it FALLS
+    # THROUGH to blocker_auth / recent_success / active_pr below — it must not
+    # ``return None`` and re-spawn past them. The parent branch returned None
+    # here, so after the cooldown a transport_failure run carrying quota/auth
+    # blocker evidence (or a recent success / active PR) bypassed every safety
+    # check. A transport cooldown spaces retries; it is not an allow.
+    if latest_run is not None and latest_run["outcome"] == "transport_failure":
+        transport_cooldown = 60  # 1 minute — shorter than rate-limit cooldown
+        ended_at = _kb._to_epoch(latest_run["ended_at"])
+        if ended_at is not None and (now - ended_at) < transport_cooldown:
+            return "transport_cooldown"
+        # Cooldown elapsed — fall through to the safety checks below (blocker_auth,
+        # recent_success, active_pr). The failure breaker still trips after
+        # failure_limit consecutive transport failures; the cooldown only spaced them.
     if latest_run is not None and latest_run["outcome"] == "rate_limited":
         if rl_cooldown <= 0:
             # Cooldown disabled — respawn immediately, skipping blocker_auth so

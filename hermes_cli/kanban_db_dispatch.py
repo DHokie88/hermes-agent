@@ -217,6 +217,8 @@ def _exit_code_kind(code: int) -> tuple[str, int]:
         return ("clean_exit", 0)
     if code == _kb.KANBAN_RATE_LIMIT_EXIT_CODE:
         return ("rate_limited", code)
+    if code == _kb.KANBAN_TRANSPORT_FAILURE_EXIT_CODE:
+        return ("transport_failure", code)
     if code == _kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE:
         return ("terminal_provider", code)
     return ("nonzero_exit", code)
@@ -1038,6 +1040,10 @@ class _DeadWorker:
     event_payload: dict
     protocol_violation: bool = False
     rate_limited: bool = False
+    transport_failure: bool = False
+    """Transport/connectivity failure: the endpoint was unreachable. Counts toward
+    the failure breaker (unlike rate_limited) so persistent transport failures
+    eventually hold the task instead of retrying forever (AC1)."""
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
@@ -1046,7 +1052,11 @@ class _DeadWorker:
     def run_outcome(self) -> str:
         # A rate-limited requeue is recorded as ``rate_limited`` so board history
         # doesn't show a phantom crash for a quota wall.
-        return "rate_limited" if self.rate_limited else "crashed"
+        if self.rate_limited:
+            return "rate_limited"
+        if self.transport_failure:
+            return "transport_failure"
+        return "crashed"
 
 
 def _classify_dead_worker(
@@ -1113,6 +1123,19 @@ def _classify_dead_worker_exit(
             "rate_limited",
             {"pid": pid, "claimer": claimer, "exit_code": code},
             rate_limited=True,
+        )
+    if kind == "transport_failure":
+        # Transport/connectivity failure: the endpoint was unreachable (timeout,
+        # connection refused, DNS failure). Unlike a quota wall, this indicates
+        # the provider is down or the network is broken. Counts toward the
+        # failure breaker so persistent transport failures eventually hold the
+        # task (AC1: classify transport separately from genuine quota).
+        return _DeadWorker(
+            kind, code,
+            f"pid {pid} exited on a transport failure (endpoint unreachable) — counted toward the failure breaker",
+            "crashed",
+            {"pid": pid, "claimer": claimer, "exit_kind": kind, "exit_code": code, "transport_failure": True},
+            transport_failure=True,
         )
     if kind == "terminal_provider":
         # The worker classified its own provider failure as unhealable (credential
@@ -1318,6 +1341,65 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
     return auto_blocked
 
 
+def _account_consecutive_transient(
+    conn: sqlite3.Connection, rate_limited_ids: list[str],
+) -> list[str]:
+    """AC2: Bound consecutive rate_limited outcomes without any successful run.
+
+    Rate-limited runs don't count toward the failure breaker (a quota window
+    should not trip it), but a task that keeps hitting the same wall without
+    any successful run in between should be held after
+    ``DEFAULT_CONSECUTIVE_TRANSIENT_LIMIT`` consecutive outcomes. This prevents
+    runaway retries on genuine quota walls that never resolve (AC2).
+
+    Returns the task ids that were blocked.
+    """
+    if not rate_limited_ids:
+        return []
+    blocked: list[str] = []
+    limit = _kb.DEFAULT_CONSECUTIVE_TRANSIENT_LIMIT
+    for tid in rate_limited_ids:
+        # Count consecutive rate_limited runs (newest-first), stopping at the
+        # first non-rate_limited run (a success, crash, or other outcome breaks
+        # the streak — the task made progress or failed differently).
+        streak = 0
+        rows = conn.execute(
+            "SELECT outcome FROM task_runs "
+            "WHERE task_id = ? AND ended_at IS NOT NULL "
+            "ORDER BY id DESC LIMIT ?",
+            (tid, limit + 1),  # one extra to detect if we're at the limit
+        ).fetchall()
+        for row in rows:
+            if row["outcome"] == "rate_limited":
+                streak += 1
+            else:
+                break  # a non-rate_limited run breaks the streak
+        if streak >= limit:
+            # Block the task with a clear auditable cause.
+            error_text = (
+                f"Task held after {streak} consecutive rate_limited outcomes "
+                f"(limit: {limit}). No substantive progress — the provider quota "
+                f"wall is persistent. Operator intervention required."
+            )
+            tripped = _record_task_failure(
+                conn, tid,
+                error=error_text,
+                outcome="rate_limited",
+                failure_limit=limit,
+                force_trip=True,
+                release_claim=False,
+                end_run=False,
+                event_payload_extra={
+                    "consecutive_transient_streak": streak,
+                    "consecutive_transient_limit": limit,
+                    "consecutive_transient": True,
+                },
+            )
+            if tripped:
+                blocked.append(tid)
+    return blocked
+
+
 def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None) -> list[str]:
     """Reclaim ``running`` tasks whose worker PID is no longer alive.
 
@@ -1331,6 +1413,12 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     sweep = _reclaim_dead_workers(conn, board=board)
     # Outside the main txn: account each crash and maybe trip the breaker.
     auto_blocked = _account_crashes(conn, sweep.crash_details) if sweep.crash_details else []
+    # AC2: Bound consecutive rate_limited outcomes. Even though rate_limited
+    # runs don't count toward the failure breaker, a task that keeps hitting
+    # the same quota wall without any successful run in between should be held
+    # after DEFAULT_CONSECUTIVE_TRANSIENT_LIMIT consecutive outcomes.
+    transient_blocked = _account_consecutive_transient(conn, sweep.rate_limited)
+    auto_blocked.extend(transient_blocked)
     # Side-channel attributes keep the public ``list[str]`` return stable;
     # ``dispatch_once`` reads them to populate ``DispatchResult``. Rate-limited
     # requeues did NOT count a failure and are NOT crashes.
@@ -1451,7 +1539,17 @@ def _record_task_failure(
 
         # Spawn path (release_claim) is still running and also clears claim
         # state; the timeout/crash path already did.
-        conn.execute(
+        #
+        # F1 (AC2 alert-once / idempotent hold accounting): the trip is gated on
+        # an ACTUAL status transition. ``rowcount > 0`` means this call moved the
+        # task INTO ``blocked``; ``rowcount == 0`` means the task was already
+        # held/blocked (or the row vanished) — re-accounting it (a repeated
+        # breaker sweep, a re-scan, or a sibling accounting path such as
+        # ``_account_consecutive_transient``) must NEVER emit a second
+        # ``gave_up`` event or re-report the task as newly auto-blocked. Without
+        # this gate every re-accounting appended another ``gave_up`` row and
+        # re-fired the auto-blocked notification (Critic t_d81754de C4: 1 -> 4).
+        cur = conn.execute(
             "UPDATE tasks SET status = 'blocked', "
             + ("claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
                if release_claim else "")
@@ -1459,6 +1557,14 @@ def _record_task_failure(
             "WHERE id = ? AND status IN ('running', 'ready', 'review')",
             (failures, error, task_id),
         )
+        if cur.rowcount == 0:
+            # Already blocked/held (or gone): no transition happened, so no
+            # ``gave_up`` event and no "newly auto-blocked" report. The hold
+            # already landed on an earlier accounting — stay idempotent. The
+            # caller (``_account_crashes`` / ``_account_consecutive_transient``)
+            # treats False as "not newly tripped", so the auto-blocked list and
+            # its downstream notification dedup together with the event.
+            return False
         payload = {
             "failures": failures,
             "effective_limit": effective_limit,

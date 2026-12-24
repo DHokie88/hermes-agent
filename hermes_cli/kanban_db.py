@@ -309,10 +309,22 @@ DEFAULT_CRASH_GRACE_SECONDS = 30
 # breaker must never trip on a throttle). 75 == BSD EX_TEMPFAIL.
 KANBAN_RATE_LIMIT_EXIT_CODE = 75
 
+# Worker exit "transport failure": the model endpoint was unreachable (connection
+# timeout, DNS failure, etc.). Unlike a rate-limit wall, this indicates the provider
+# is down or the network path is broken — counting toward the failure breaker so
+# persistent transport failures eventually hold the task instead of retrying forever.
+# 76 is the next available code after 75 (EX_TEMPFAIL) and before 78 (EX_CONFIG).
+KANBAN_TRANSPORT_FAILURE_EXIT_CODE = 76
+
 # Worker exit "provider rejected the configuration": credential revoked (401/403), model gone
 # (404), TLS chain broken — a retry cannot fix it, so the dispatcher parks the card blocked on
 # the FIRST occurrence instead of spending ``failure_limit`` identical spawns. 78 == BSD EX_CONFIG.
 KANBAN_TERMINAL_PROVIDER_EXIT_CODE = 78
+
+# Maximum consecutive rate_limited outcomes before the task is held (AC2).
+# Prevents runaway retries on genuine quota walls that never resolve.
+# A successful run in between resets the counter.
+DEFAULT_CONSECUTIVE_TRANSIENT_LIMIT = 10
 
 
 def _resolve_crash_grace_seconds() -> int:

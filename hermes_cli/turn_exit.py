@@ -7,6 +7,15 @@ Worker identity is supplied by the caller, not inferred from a daemon's environm
 TRANSIENT_PROVIDER_REASONS = frozenset({
     "rate_limit", "upstream_rate_limit", "billing", "overloaded", "server_error", "timeout",
 })
+# Transport/connectivity failures: the endpoint was unreachable or did not answer.
+# These are NOT provider quota walls — they indicate the provider is down or the
+# network path is broken. Separated from genuine rate-limit semantics so the
+# dispatcher can count them toward the failure breaker (AC1: classify transport
+# separately from genuine quota).
+TRANSPORT_FAILURE_REASONS = frozenset({"timeout"})
+# Genuine provider quota / rate-limit walls: the provider answered and said "slow
+# down" or "out of credits". These do NOT count toward the failure breaker.
+RATE_LIMIT_REASONS = TRANSIENT_PROVIDER_REASONS - TRANSPORT_FAILURE_REASONS
 # These failures need an operator change; the dispatcher parks the task immediately.
 TERMINAL_PROVIDER_REASONS = frozenset({
     "auth", "auth_permanent", "model_not_found", "ssl_cert_verification", "upstream_blocked",
@@ -33,6 +42,12 @@ def turn_exit_code(
         return 0
     if kanban_worker:
         reason = result.get("failure_reason")
+        # Transport failures (timeout) get their own exit code so the dispatcher
+        # can count them toward the failure breaker instead of treating them as
+        # quota walls that retry forever (AC1).
+        if reason in TRANSPORT_FAILURE_REASONS:
+            from hermes_cli.kanban_db import KANBAN_TRANSPORT_FAILURE_EXIT_CODE
+            return KANBAN_TRANSPORT_FAILURE_EXIT_CODE
         if reason in transient_reasons:
             from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
             return KANBAN_RATE_LIMIT_EXIT_CODE
