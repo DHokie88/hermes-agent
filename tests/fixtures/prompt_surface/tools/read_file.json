@@ -3,6 +3,12 @@
   "name": "read_file",
   "parameters": {
     "properties": {
+      "char_offset": {
+        "default": 0,
+        "description": "Resume position inside the line at offset, when a previous page ended mid-line under a route-scoped read cap (the continuation hint names it). Default 0.",
+        "minimum": 0,
+        "type": "integer"
+      },
       "limit": {
         "default": 2000,
         "description": "Maximum number of lines to read. Reads are additionally capped at a ~100K-character budget with a next_offset continuation.",
