@@ -1786,6 +1786,56 @@ def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
     return total
 
 
+def count_running_tasks_per_profile_other_boards(
+    board: Optional[str] = None,
+) -> dict[str, int]:
+    """Per-assignee ``running`` task counts across every board EXCEPT ``board``.
+
+    The per-profile cap (``kanban.max_in_progress_per_profile``, #21582) must
+    hold across the HOST, exactly like the ``max_in_progress`` cap. The host-level
+    budget already counts other boards via :func:`count_running_tasks_other_boards`,
+    but the per-profile query in :func:`_dispatch_once_locked` is board-local, so
+    one assignee could hold one task PER BOARD across N boards. This mirrors the
+    host-cap helper and returns each assignee's running-task total on the OTHER
+    boards, so the caller adds it to the current board's counts before enforcing
+    the cap. Boards are matched by resolved DB path, so ``HERMES_KANBAN_DB``
+    (pins every board to one file) yields ``{}``. Fails open per board.
+    """
+    try:
+        current_path = str(_kb.kanban_db_path(board=board).expanduser().resolve())
+    except Exception:
+        current_path = None
+    try:
+        boards = _kb.list_boards(include_archived=False)
+    except Exception:
+        return {}
+    totals: dict[str, int] = {}
+    for meta in boards:
+        slug = meta.get("slug") or _kb.DEFAULT_BOARD
+        try:
+            path = _kb.kanban_db_path(board=slug).expanduser()
+            resolved = str(path.resolve())
+            if current_path is not None and resolved == current_path:
+                continue
+            if not path.exists():
+                continue
+            other = _kbc.connect(board=slug)
+            try:
+                for prow in other.execute(
+                    "SELECT assignee, COUNT(*) AS n FROM tasks "
+                    "WHERE status = 'running' AND assignee IS NOT NULL "
+                    "GROUP BY assignee"
+                ):
+                    name = prow["assignee"]
+                    totals[name] = totals.get(name, 0) + int(prow["n"])
+            finally:
+                with contextlib.suppress(Exception):
+                    other.close()
+        except Exception:
+            continue
+    return totals
+
+
 def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
     """Classify system memory pressure: ok/elevated/critical/unknown.
 
@@ -2192,6 +2242,12 @@ def _dispatch_once_locked(
             "GROUP BY assignee"
         ):
             per_profile_running[prow["assignee"]] = int(prow["n"])
+        # Cross-board: the per-profile cap bounds the HOST, mirroring the
+        # max_in_progress cap (count_running_tasks_other_boards). The query above
+        # is board-local, so without this an assignee at the cap on one board is
+        # invisible to another board's tick and gets a task PER BOARD.
+        for name, n in count_running_tasks_per_profile_other_boards(board).items():
+            per_profile_running[name] = per_profile_running.get(name, 0) + n
     # Review-lane reservation: the ready loop runs first and would otherwise
     # consume the ENTIRE shared budget, starving reviews under a sustained ready
     # backlog. When spawnable review work exists and there is any budget, hold
