@@ -22,6 +22,7 @@ from hypothesis import strategies as st
 
 from tools.builtin.files import route_read_caps as rrc
 from tools.builtin.files import tool as file_tools
+from tools.builtin.files import tracking
 from tools.builtin.files.tool import read_file_tool
 
 
@@ -537,3 +538,24 @@ def test_e2e_extracted_document_route_cap(monkeypatch, tmp_path):
             pytest.fail("extracted-document pagination did not terminate")
     whole = "".join("".join(collected[n]) for n in sorted(collected))
     assert "MARKER" in whole and "ENDMARKER" in whole
+
+
+@pytest.mark.parametrize("name", ["plain.txt", "book.ipynb"])
+def test_e2e_cell_read_ignores_the_route_cap(monkeypatch, tmp_path, name):
+    """A cell's read is consumed by code, so neither the plain nor the extracted path pages it;
+    the same read by the model on the same route is capped."""
+    _bind_local(monkeypatch, tmp_path)
+    rrc.register_route_read_cap("t5e2c6b-cell", 300)
+    body = "\n".join(f"row-{i:03d} payload" for i in range(60))
+    if name.endswith(".ipynb"):
+        body = json.dumps({"nbformat": 4, "nbformat_minor": 4, "metadata": {}, "cells": [
+            {"cell_type": "markdown", "metadata": {}, "source": [body]}]})
+    target = tmp_path / name
+    target.write_text(body, encoding="utf-8")
+    with rrc.read_route("t5e2c6b-cell"):
+        with tracking.programmatic_file_read():
+            cell = _j(read_file_tool(str(target), task_id="t5e-cell"))
+        model = _j(read_file_tool(str(target), task_id="t5e-cell-model"))
+    assert "row-000" in cell["text"] and "row-059" in cell["text"]
+    assert "route_capped" not in cell and not cell.get("truncated")
+    assert model.get("route_capped") is True and len(model["content"]) <= 300

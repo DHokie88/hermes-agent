@@ -127,6 +127,30 @@ def _apply_char_budget(result_dict: dict, content: str, offset: int, total_lines
     return trimmed
 
 
+def _fit_read_budget(result_dict: dict, content: str, offset: int, char_offset: int,
+                     *, route_mode: bool) -> str:
+    """Fit a read's line-numbered *content* to the active budget, annotating *result_dict* when cut.
+
+    A cell's read is consumed by code (only what it prints enters context): no char budget.
+    *route_mode* is the route-scoped walk: it applies any mid-line resume even when the page fits, and
+    splits a line longer than the cap across pages with a char_offset resume instead of clamping it
+    with loss.
+    """
+    if is_programmatic_read():
+        return content
+    max_chars = route_read_caps.resolve_read_cap_chars(_get_max_read_chars)
+    if route_mode:
+        page = route_read_caps.paginate_capped_page(content, offset, max_chars, char_offset)
+        result_dict["content"] = page.content
+        if page.truncated:
+            route_read_caps.annotate_route_truncation(
+                result_dict, page, max_chars, route_read_caps.active_read_route())
+        return page.content
+    if len(content) > max_chars:
+        return _apply_char_budget(result_dict, content, offset, result_dict.get("total_lines", "unknown"), max_chars)
+    return content
+
+
 # Above this size, a wide read (limit > 200) gets a hint toward targeted reads.
 _LARGE_FILE_HINT_BYTES = 512_000
 
@@ -548,16 +572,8 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
         result_dict["hint"] = (
             f"Use offset={end_line + 1} to continue reading "
             f"(showing {offset}-{min(end_line, total_lines)} of {total_lines} lines)")
-    max_chars = route_read_caps.resolve_read_cap_chars(_get_max_read_chars)
-    if route_read_caps.route_cap_active() and not is_programmatic_read():
-        page = route_read_caps.paginate_capped_page(
-            result_dict["content"], offset, max_chars, char_offset)
-        result_dict["content"] = page.content
-        if page.truncated:
-            route_read_caps.annotate_route_truncation(
-                result_dict, page, max_chars, route_read_caps.active_read_route())
-    elif len(result_dict["content"]) > max_chars and not is_programmatic_read():
-        _apply_char_budget(result_dict, result_dict["content"], offset, total_lines, max_chars)
+    _fit_read_budget(result_dict, result_dict["content"], offset, char_offset,
+                     route_mode=route_read_caps.route_cap_active())
     if result_dict["content"]:
         rendered = result_dict["content"]
         result_dict["content"] = redact_sensitive_text(
@@ -813,23 +829,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         # redaction (skip the regex pass on huge content); truncate gracefully
         # with a next_offset instead of rejecting.
         file_size = result_dict.get("file_size", 0)
-        max_chars = route_read_caps.resolve_read_cap_chars(_get_max_read_chars)
-        # A cell's read is consumed by code (only what it prints enters context): no char budget.
-        if route_mode and not is_programmatic_read():
-            # Route-scoped walk: applies any mid-line resume even when the page
-            # fits, and a line longer than the cap is split across pages with a
-            # char_offset resume instead of being clamped with loss.
-            page = route_read_caps.paginate_capped_page(
-                result.content or "", offset, max_chars, char_offset)
-            result.content = page.content
-            result_dict["content"] = page.content
-            if page.truncated:
-                route_read_caps.annotate_route_truncation(
-                    result_dict, page, max_chars, route_read_caps.active_read_route())
-        elif len(result.content or "") > max_chars and not is_programmatic_read():
-            result.content = _apply_char_budget(
-                result_dict, result.content or "", offset,
-                result_dict.get("total_lines", "unknown"), max_chars)
+        result.content = _fit_read_budget(result_dict, result.content, offset, char_offset, route_mode=route_mode)
         redacted = False
         if result.content:
             unredacted = result.content

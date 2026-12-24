@@ -26,6 +26,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from tools.builtin.files import route_read_caps
+
 # route (provider id) -> read_file result cap in characters.
 # 6,000 chars ≈ 2,557 AORUS tokens per page (measured in t_3caed4d7 attempt 1,
 # partial-findings); the paginator floor is MIN_ROUTE_CAP_CHARS (64) chars.
@@ -51,8 +53,6 @@ def apply_route_read_cap_policy(provider_id: Any) -> None:
     fires whichever identity the session carries; registration and selection
     stay self-consistent on the exact pid the session reports.
     """
-    from tools.builtin.files import route_read_caps
-
     pid = str(provider_id or "").strip()
     cap = ROUTE_READ_CAP_POLICY.get(pid)
     if cap is None and pid.startswith("custom:"):
