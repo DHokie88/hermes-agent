@@ -31,6 +31,7 @@ from tools.builtin.files.models import (
     DEFAULT_READ_LIMIT, cell_read_fields, count_conflict_blocks, directory_listing,
     normalize_read_pagination, normalize_search_pagination,
     tail_request, tail_start)
+from tools.builtin.files import route_read_caps
 from tools.builtin.files import state as file_state
 from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
@@ -464,7 +465,7 @@ def _special_file_kind(path) -> str | None:
 
 
 def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task_id: str,
-                             tail: int | None = None) -> str | None:
+                             tail: int | None = None, char_offset: int = 0) -> str | None:
     """Render an extractable document (.docx/.xlsx/.pdf/...) as paginated text.
 
     Returns the JSON result, a tool_error for an actionable extraction failure
@@ -505,7 +506,9 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
         if archived:
             # Each wrapped line, gutter included, must also fit the read budget: a line the budget cuts
             # mid-way advances next_offset past its remainder.
-            wrap_width = max(1, min(get_max_line_length(), _get_max_read_chars() - _ARCHIVE_GUTTER_CHARS))
+            wrap_width = max(1, min(get_max_line_length(),
+                                    route_read_caps.resolve_read_cap_chars(_get_max_read_chars)
+                                    - _ARCHIVE_GUTTER_CHARS))
             extracted_text, wrapped = pageable_archive_text(
                 document_bytes.decode("utf-8", errors="replace"), str(_resolved), wrap_width)
         else:
@@ -545,8 +548,15 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
         result_dict["hint"] = (
             f"Use offset={end_line + 1} to continue reading "
             f"(showing {offset}-{min(end_line, total_lines)} of {total_lines} lines)")
-    max_chars = _get_max_read_chars()
-    if len(result_dict["content"]) > max_chars and not is_programmatic_read():
+    max_chars = route_read_caps.resolve_read_cap_chars(_get_max_read_chars)
+    if route_read_caps.route_cap_active() and not is_programmatic_read():
+        page = route_read_caps.paginate_capped_page(
+            result_dict["content"], offset, max_chars, char_offset)
+        result_dict["content"] = page.content
+        if page.truncated:
+            route_read_caps.annotate_route_truncation(
+                result_dict, page, max_chars, route_read_caps.active_read_route())
+    elif len(result_dict["content"]) > max_chars and not is_programmatic_read():
         _apply_char_budget(result_dict, result_dict["content"], offset, total_lines, max_chars)
     if result_dict["content"]:
         rendered = result_dict["content"]
@@ -611,7 +621,8 @@ def _record_successful_read(task_data: dict, task_id: str, path: str, resolved_s
                             offset: int, limit: int, dedup_key: tuple, *, partial: bool,
                             redacted: bool = False, end_line: int | None = None,
                             total_lines=None, version_before=None, snapshot=None,
-                            uses_host: bool = True, content: str | None = None) -> int:
+                            uses_host: bool = True, content: str | None = None,
+                            loop_key_extra=None) -> int:
     """Bookkeeping after a real (non-stub) read; returns the consecutive-read count."""
     ledger = file_state.get_ledger()
     snap = (snapshot or _file_version(resolved_str)) if (uses_host and version_before is not None) else None
@@ -619,7 +630,8 @@ def _record_successful_read(task_data: dict, task_id: str, path: str, resolved_s
     ledger_version = file_state.version_from_snapshot(snap) if snap is not None else file_state.UNKNOWN
     complete = False
     with _read_tracker_lock:
-        count, dedup = _note_read_served(task_data, dedup_key, path, offset, limit, content)
+        count, dedup = _note_read_served(task_data, dedup_key, path, offset, limit, content,
+                                         loop_key_extra=loop_key_extra)
         task_data["read_history"].add((path, offset, limit))
         if stable and snap is not None and count < 4:
             dedup[dedup_key] = version_before
@@ -669,12 +681,14 @@ def _denied_or_directory_listing(resolved, task_id: str) -> str | None:
         return tool_error(block_error)
     if _file_ops_uses_host_paths(_get_file_ops(task_id)) and os.path.isdir(resolved):
         cell = is_programmatic_read()  # a cell gets every entry; the model's table keeps to the read budget
-        listing = directory_listing(str(resolved), structured=cell, max_chars=None if cell else _get_max_read_chars())
+        listing = directory_listing(str(resolved), structured=cell,
+                                    max_chars=None if cell else route_read_caps.resolve_read_cap_chars(_get_max_read_chars))
         return json.dumps(listing, ensure_ascii=False)
     return None
 
 
-def _read_page(file_ops, resolved, path, task_id, offset, limit, tail):
+def _read_page(file_ops, resolved, path, task_id, offset, limit, tail,
+               char_offset: int = 0, *, route_mode: bool = False):
     """Resolve a tail before dedup; defer an ordinary page until we know it isn't cached."""
     host = _file_ops_uses_host_paths(file_ops)
     source = resolved if host else path
@@ -682,7 +696,11 @@ def _read_page(file_ops, resolved, path, task_id, offset, limit, tail):
     result = None
     if tail is not None:
         offset, result = file_ops.read_tail(source, tail, limit)
-    key = (resolved, offset, limit)
+    # Route-scoped read caps (candidate t_d5be2c6b): under a route cap the key
+    # carries char_offset too, so mid-line continuation pages are distinct
+    # regions; every other route keeps the three-element key.
+    key = ((resolved, offset, limit, char_offset) if route_mode
+           else (resolved, offset, limit))
     data, cached, served = _dedup_lookup(task_id, key)
     # A review fork shares its parent's task ID but needs its own read (#95976).
     if (served and cached is not None and before == cached and not is_background_review()
@@ -693,8 +711,12 @@ def _read_page(file_ops, resolved, path, task_id, offset, limit, tail):
     return offset, result, before, data, key
 
 
-def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, task_id: str = "default") -> str:
+def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, task_id: str = "default",
+                   char_offset: int = 0) -> str:
     """Read a file with pagination and line numbers.
+
+    ``char_offset`` resumes inside the line at ``offset`` when a previous page
+    ended mid-line (route-scoped read caps only; ignored on every other route).
 
     Guard order: NT/device-namespace prefix (raw string, no resolution) →
     device-path blocklist (no I/O) → stat-based special-file guard (host only)
@@ -705,6 +727,17 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         raw_offset = offset
         offset, limit = normalize_read_pagination(offset, limit)
         tail, limit = tail_request(raw_offset, limit)
+
+        # Route-scoped read cap (candidate t_d5be2c6b): an explicitly selected
+        # route with a registered cap pages results through the route paginator.
+        # Every other route — no selection, or a selection without a registered
+        # cap — keeps the profile-wide budget and the legacy truncator, byte for
+        # byte. char_offset resumes a line the previous page ended inside; a tail
+        # window is line-anchored, so it ignores the resume.
+        route_mode = route_read_caps.route_cap_active()
+        char_offset = route_read_caps.coerce_char_offset(char_offset)
+        if route_mode and tail is not None:
+            char_offset = 0
 
         # On the RAW model-supplied string, before any expanduser()/resolve():
         # on Windows resolving \??\UNC\host\share already sends SMB auth (NTLM
@@ -743,7 +776,8 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         if refused_or_listed is not None:
             return refused_or_listed
 
-        extracted = _read_extracted_document(path, _resolved, offset, limit, task_id, tail=tail)
+        extracted = _read_extracted_document(path, _resolved, offset, limit, task_id,
+                                             tail=tail, char_offset=char_offset)
         if extracted is not None:
             return extracted
 
@@ -760,7 +794,8 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
             return cached_not_found
         file_ops = _get_file_ops(task_id)
         offset, result, version_before, task_data, dedup_key = _read_page(
-            file_ops, resolved_str, path, task_id, offset, limit, tail)
+            file_ops, resolved_str, path, task_id, offset, limit, tail,
+            char_offset=char_offset, route_mode=route_mode)
         if result is None:
             return _dedup_stub_or_block(task_data, dedup_key, path)
         result_dict = result.to_dict()
@@ -778,9 +813,20 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         # redaction (skip the regex pass on huge content); truncate gracefully
         # with a next_offset instead of rejecting.
         file_size = result_dict.get("file_size", 0)
-        max_chars = _get_max_read_chars()
+        max_chars = route_read_caps.resolve_read_cap_chars(_get_max_read_chars)
         # A cell's read is consumed by code (only what it prints enters context): no char budget.
-        if len(result.content or "") > max_chars and not is_programmatic_read():
+        if route_mode and not is_programmatic_read():
+            # Route-scoped walk: applies any mid-line resume even when the page
+            # fits, and a line longer than the cap is split across pages with a
+            # char_offset resume instead of being clamped with loss.
+            page = route_read_caps.paginate_capped_page(
+                result.content or "", offset, max_chars, char_offset)
+            result.content = page.content
+            result_dict["content"] = page.content
+            if page.truncated:
+                route_read_caps.annotate_route_truncation(
+                    result_dict, page, max_chars, route_read_caps.active_read_route())
+        elif len(result.content or "") > max_chars and not is_programmatic_read():
             result.content = _apply_char_budget(
                 result_dict, result.content or "", offset,
                 result_dict.get("total_lines", "unknown"), max_chars)
@@ -823,7 +869,8 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
                                         version_before=version_before,
                                         snapshot=getattr(result, "_snapshot", None),
                                         uses_host=_file_ops_uses_host_paths(file_ops),
-                                        content=result.content)
+                                        content=result.content,
+                                        loop_key_extra=char_offset if route_mode else None)
         if count >= 4:
             return tool_error(
                 f"BLOCKED: You have read this exact file region {count} times in a row. "
@@ -1389,7 +1436,8 @@ READ_FILE_SCHEMA = {
         "properties": {
             "path": {"type": "string", "description": "File to read, or a directory to list with each entry's type and size (absolute, relative, or ~/path)"},
             "offset": {"type": "integer", "description": "Line number to start reading from (1-indexed); negative reads the last N lines", "default": 1},
-            "limit": {"type": "integer", "description": "Maximum number of lines to read. Reads are additionally capped at a ~100K-character budget with a next_offset continuation.", "default": DEFAULT_READ_LIMIT, "maximum": 2000}
+            "limit": {"type": "integer", "description": "Maximum number of lines to read. Reads are additionally capped at a ~100K-character budget with a next_offset continuation.", "default": DEFAULT_READ_LIMIT, "maximum": 2000},
+            "char_offset": {"type": "integer", "description": "Resume position inside the line at offset, when a previous page ended mid-line under a route-scoped read cap (the continuation hint names it). Default 0.", "default": 0, "minimum": 0}
         },
         "required": ["path"]
     }
@@ -1525,7 +1573,7 @@ SEARCH_FILES_SCHEMA = {
 
 def _handle_read_file(args, **kw):
     tid = kw.get("task_id") or "default"
-    return read_file_tool(path=args.get("path", ""), offset=args.get("offset", 1), limit=args.get("limit", DEFAULT_READ_LIMIT), task_id=tid)
+    return read_file_tool(path=args.get("path", ""), offset=args.get("offset", 1), limit=args.get("limit", DEFAULT_READ_LIMIT), task_id=tid, char_offset=args.get("char_offset", 0))
 
 
 def _handle_write_file(args, **kw):

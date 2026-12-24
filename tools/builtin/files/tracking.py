@@ -197,14 +197,23 @@ def _dedup_lookup(task_id: str, dedup_key: tuple) -> tuple[dict, object, bool]:
 
 
 def _note_read_served(task_data: dict, dedup_key: tuple, path: str, offset: int, limit: int,
-                      content: str | None = None) -> tuple[int, dict]:
+                      content: str | None = None, loop_key_extra=None) -> tuple[int, dict]:
     """Record that a read's content was served; returns ``(consecutive count, dedup map)``.
-    The loop key includes the served text, so a region whose content changed between reads is not a repeat."""
+    The loop key includes the served text, so a region whose content changed between reads is not a repeat.
+
+    *loop_key_extra* (route-scoped read caps, candidate t_d5be2c6b) marks
+    mid-line continuation pages of the same line as distinct reads: without it
+    every page of a long line counts as one repeated region and trips the
+    consecutive-read block. None keeps the legacy key shape exactly.
+    """
     if _programmatic_read.get():
         return 1, {}
     task_data["dedup_hits"].pop(dedup_key, None)
     task_data["dedup_generation_reads"].add(dedup_key)
-    return _bump_consecutive(task_data, ("read", path, offset, limit, hash(content))), task_data["dedup"]
+    consecutive_key = ("read", path, offset, limit, hash(content))
+    if loop_key_extra is not None:
+        consecutive_key = consecutive_key + (loop_key_extra,)
+    return _bump_consecutive(task_data, consecutive_key), task_data["dedup"]
 
 
 def _bump_consecutive(task_data: dict, key: tuple) -> int:
