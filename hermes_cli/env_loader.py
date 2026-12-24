@@ -280,6 +280,13 @@ def hydrate_profile_secret_sources(hermes_home: str | os.PathLike) -> dict[str, 
 
     if worker_config_snapshot() is not None:
         return {}
+    # Operator opt-out (HERMES_NO_SECRETS / --no-secrets, t_c10edbf5): resolve nothing for this
+    # home. Same shape as the private-bootstrap skip above — the home is NOT marked applied, so a
+    # later load in a non-gated process still resolves it.
+    from hermes_cli import _early_recovery
+
+    if _early_recovery.external_secrets_suppressed():
+        return {}
     home = Path(hermes_home)
     home_key = hermes_home_key(home)
     # Loop-side callers (sender authorization, dashboard handlers) land here on every request. A home
@@ -311,6 +318,13 @@ def secret_sources_ready(hermes_home: str | os.PathLike) -> bool:
     with _SECRET_SOURCE_RECORD_LOCK:
         if hermes_home_key(home) in _APPLIED_HOMES:
             return True
+    # Operator opt-out (HERMES_NO_SECRETS / --no-secrets, t_c10edbf5): a gated hydrate pulls no
+    # source, so the home is "ready" in the same sense as one with no secrets: section — a gateway
+    # health check must not wait on resolution that will never run.
+    from hermes_cli import _early_recovery
+
+    if _early_recovery.external_secrets_suppressed():
+        return True
     try:
         cfg = _load_secrets_config(home)
     except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- unreadable: a hydrate would retry it
@@ -1391,6 +1405,14 @@ def _apply_external_secret_sources(home_path: Path) -> None:
     the ``_SECRET_SOURCES`` map and status lines."""
     home_key = hermes_home_key(home_path)
     if home_key in _APPLIED_HOMES:
+        return
+
+    # Operator opt-out (HERMES_NO_SECRETS / --no-secrets, t_c10edbf5): the vault is never touched,
+    # no source values are applied and no status lines print. The home is NOT marked applied
+    # (same reasoning as the config-read failure below), so a load once the gate is gone resolves it.
+    from hermes_cli import _early_recovery
+
+    if _early_recovery.external_secrets_suppressed():
         return
 
     # Neither early return marks the home applied: a malformed config.yaml would otherwise permanently

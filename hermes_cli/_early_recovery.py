@@ -81,6 +81,34 @@ def _should_skip_external_secret_sources() -> bool:
     return _UPDATE_RETRY_RECOVERED or sys.argv[1:2] == ["update"]
 
 
+# Operator opt-out gates for external secret-source resolution (t_c10edbf5). Both gates are
+# ADDITIVE: with neither present the default behavior is unchanged. They exist so discovery /
+# containment runs (read-only CLI subcommands, no-secret-access boundaries) can deterministically
+# avoid touching the credential vault at startup instead of every ``hermes`` invocation resolving
+# it via ``op``/``bws``/command helpers.
+_NO_SECRETS_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def external_secrets_suppressed() -> bool:
+    """True when the operator opted out of external secret-source resolution for this process.
+
+    Two gates, consulted by every external-secret application path in ``hermes_cli.env_loader``:
+
+    * ``HERMES_NO_SECRETS`` set to a truthy value (``1``/``true``/``yes``/``on``, case-insensitive,
+      surrounding whitespace tolerated). Anything else — absent, empty, ``0``, ``false`` — does
+      NOT gate, so an unset or falsy variable can never change behavior.
+    * ``--no-secrets`` anywhere in ``sys.argv``. The CLI flag is parsed by the top-level parser,
+      but the startup ``load_hermes_dotenv()`` runs at ``hermes_cli.main`` import time — before
+      argparse — so this same argv scan that :func:`_should_skip_external_secret_sources` uses
+      for ``update`` is what makes ``hermes --no-secrets <subcommand>`` deterministic. It also
+      holds for a flag the subcommand's own parser would reject: the vault is never touched
+      before argparse runs.
+    """
+    if (os.environ.get("HERMES_NO_SECRETS") or "").strip().lower() in _NO_SECRETS_TRUTHY_VALUES:
+        return True
+    return "--no-secrets" in sys.argv[1:]
+
+
 def _project_root() -> Path:
     return Path(__file__).resolve().parent.parent
 

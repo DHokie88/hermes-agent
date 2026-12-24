@@ -147,6 +147,11 @@ def _add_top_level_flags(parser: argparse.ArgumentParser) -> None:
     """Top-level (pre-subcommand) flags; ``-m/--provider`` pair with ``-z`` without ``chat``."""
     add, inherited = parser.add_argument, _inherited_flag
     add("--version", "-V", action="store_true", help="Show version and exit")
+    add("--no-secrets", action="store_true", default=False, help=(
+        "Do not resolve external secret sources (1Password, Bitwarden, command helpers) for "
+        "this invocation: the vault is never touched at startup and no source values are "
+        "applied to the environment. Also settable via HERMES_NO_SECRETS=1. Intended for "
+        "discovery/containment runs that must not access credentials."))
     add("-z", "--oneshot", metavar="PROMPT", default=None, help=(
         "One-shot mode: send a single prompt and print ONLY the final "
         "response text to stdout. No banner, no spinner, no tool "
