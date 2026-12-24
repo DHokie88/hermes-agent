@@ -35,7 +35,7 @@ from agent.kanban_turn_recovery import (
     should_recover_turn,
     worker_claim_is_live,
 )
-from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
+from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE, KANBAN_TRANSPORT_FAILURE_EXIT_CODE
 
 KANBAN_ENV = (
     "HERMES_KANBAN_TASK",
@@ -65,6 +65,12 @@ def _failed(*, retryable: bool = True, reason: str = "timeout",
             "completed": False, "messages": []}
 
 
+def _overloaded() -> dict:
+    """A provider wall that is still retried in place (unlike a quota or billing wall) and,
+    once given up on, releases as the neutral 75. A ``timeout`` is a transport failure (76)."""
+    return _failed(reason="overloaded")
+
+
 def _success() -> dict:
     return {"failed": False, "completed": True, "final_response": "done", "messages": []}
 
@@ -80,7 +86,7 @@ def _settled() -> dict:
     claim while the result still reads ``completed=False`` — and here it ALSO carries a
     retryable failure stamp (the loop exhausted its provider retries, then hit the
     iteration cap). The settlement veto must win over the eligible-looking stamp."""
-    return {**_failed(retryable=True), "turn_exit_reason": "max_iterations_reached(60/60)"}
+    return {**_overloaded(), "turn_exit_reason": "max_iterations_reached(60/60)"}
 
 
 def _partial() -> dict:
@@ -515,12 +521,19 @@ def test_recovers_in_place(owner_worker):
     assert context["task_id"] in entered[1] and "t_foreign" not in entered[1]
 
 
-def test_budget_exhausted_stops_and_releases(owner_worker):
-    """Bounded, then released: the loop stops at the cap, and the exhausted transient wall
-    still reaches the dispatcher as the neutral code."""
-    run, entered, _ = owner_worker(_failed, recovery=1)  # never recovers
+@pytest.mark.parametrize(
+    ("script", "code"),
+    [
+        pytest.param(_overloaded, KANBAN_RATE_LIMIT_EXIT_CODE, id="provider-wall"),
+        pytest.param(_failed, KANBAN_TRANSPORT_FAILURE_EXIT_CODE, id="transport-timeout"),
+    ],
+)
+def test_budget_exhausted_stops_and_releases(script, code, owner_worker):
+    """Bounded, then released: the loop stops at the cap, and the dispatcher gets the neutral
+    code for an exhausted provider wall but the breaker-counted code for a transport timeout."""
+    run, entered, _ = owner_worker(script, recovery=1)  # never recovers
 
-    assert run() == KANBAN_RATE_LIMIT_EXIT_CODE
+    assert run() == code
     assert len(entered) == 2  # original + one recovery attempt
 
 
@@ -570,7 +583,7 @@ def test_claim_denial_stops_before_model_reentry(owner_worker, caplog):
     nudge, says so, and still leaves the dispatcher its neutral release."""
     import logging
 
-    run, entered, _ = owner_worker([_failed()], expires=1)
+    run, entered, _ = owner_worker([_overloaded()], expires=1)
     with caplog.at_level(logging.WARNING, logger="agent.kanban_turn_recovery"):
         assert run() == KANBAN_RATE_LIMIT_EXIT_CODE
     assert len(entered) == 1
@@ -587,7 +600,7 @@ def test_worker_client_reports_the_owner_exit_and_reply(owner_worker, monkeypatc
     from hermes_cli import gateway_client, kanban_worker_client
     from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 
-    run, _entered, context = owner_worker(_failed, recovery=1)
+    run, _entered, context = owner_worker(_overloaded, recovery=1)
     assert run() == KANBAN_RATE_LIMIT_EXIT_CODE
     submitted = []
 
@@ -657,15 +670,15 @@ def _goal_cases():
     its own setup, because the refusal reason IS the setup."""
     neutral = KANBAN_RATE_LIMIT_EXIT_CODE
     return [
-        pytest.param("recovery-denied", {"expires": 1}, _failed, neutral, 1),
+        pytest.param("recovery-denied", {"expires": 1}, _overloaded, neutral, 1),
         pytest.param("lease-expired-during-backoff", {"expires": 1_600, "clock": (1_000, 1_700)},
-                     _failed, neutral, 1),
+                     _overloaded, neutral, 1),
         pytest.param("quota-wall-billing", {}, lambda: _failed(reason="billing"), neutral, 1),
         pytest.param("quota-wall-upstream", {}, lambda: _failed(reason="upstream_rate_limit"),
                      neutral, 1),
         pytest.param("interrupt", {}, _interrupted, 130, 1),
         pytest.param("terminal-settlement", {}, _settled, neutral, 1),
-        pytest.param("budget-exhausted", {"recovery": 1}, _failed, neutral, 2),
+        pytest.param("budget-exhausted", {"recovery": 1}, _overloaded, neutral, 2),
         pytest.param("unfinished-nonfailed", {}, _partial, 1, 1),
     ]
 
