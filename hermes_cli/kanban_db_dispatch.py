@@ -17,6 +17,7 @@ import sys
 import time
 from dataclasses import dataclass
 from dataclasses import field
+from pathlib import Path  # noqa: F401 -- legacy re-export (pre-split import path)
 from typing import Any
 from typing import Callable
 from typing import Iterable
@@ -24,6 +25,7 @@ from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 
+from hermes_cli._startup_fast import project_root_str  # noqa: F401 -- legacy re-export (pre-split import path)
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 
