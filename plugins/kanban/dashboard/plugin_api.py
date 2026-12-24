@@ -38,6 +38,7 @@ from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_diagnostics as kd
 from hermes_cli.kanban_db import KANBAN_ATTACHMENT_MAX_BYTES, _collision_free_path, _safe_attachment_name
+from plugins.kanban.dashboard.bulk_reassign import reclaim_and_reassign
 
 log = logging.getLogger(__name__)
 
@@ -890,17 +891,6 @@ def delete_link(parent_id: str = Query(...), child_id: str = Query(...), board: 
         return {"ok": bool(kanban_db.unlink_tasks(conn, parent_id, child_id))}
 
 
-def _task_has_reclaimable_claim(conn, tid: str) -> bool:
-    """True when the task is currently running under a claim — the state an unbound
-    ``reclaim_first`` would release. Mirrors ``reclaim_task``'s own "something to reclaim"
-    test (``status == 'running'`` OR a non-NULL ``claim_lock``); a task outside it has
-    nothing for a reclaim to release, so an unbound path over it is not destructive. Used by
-    the bulk generation precondition (PO #1577 R1)."""
-    row = conn.execute(
-        "SELECT status, claim_lock FROM tasks WHERE id = ?", (tid,)).fetchone()
-    return row is not None and (row["status"] == "running" or row["claim_lock"] is not None)
-
-
 def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str], entry: dict) -> None:
     """Apply the bulk patch to one task, recording refusals in ``entry`` without aborting the
     remaining ops — except a rejected status verb (``_StatusRejected`` propagates)."""
@@ -913,60 +903,13 @@ def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str],
     if payload.assignee is not None:
         try:
             if payload.reclaim_first:
-                # PO #1577 R1 / #1587 R5 — backend-enforced no-run precondition.
-                # When the client CARRIES a generation-bound ``expected_run_ids`` map,
-                # a task that is currently running but ABSENT from that map must not be
-                # released unbound: that is the stale-decision window where a task claimed
-                # after the UI snapshot is omitted from the snapshot-built map, and an
-                # unbound reclaim would destroy the run the operator never saw (Critic
-                # t_c5e47a69 S5).  R5 closes the guard→claim→reclaim TOCTOU window:
-                # never invoke unbound reclaim for a carried-map omitted id.
-                # Refuse per-item — fail closed, visible actionable error, sibling
-                # independence preserved.  When the field is entirely absent the legacy
-                # unbound non-UI contract (S6c / BulkTaskBody docstring) stands unchanged.
-                carried = payload.expected_run_ids is not None
-                gen = (payload.expected_run_ids or {}).get(tid)
-                if carried and gen is None:
-                    # Carried-map omitted id: refuse if currently running, else assign
-                    # directly via assign_task (atomic write_txn check — no unbound reclaim).
-                    # R5: the previous path fell through to reassign_task(reclaim_first=True,
-                    # expected_run_id=None) which is an unbound reclaim that can release a
-                    # post-snapshot run when a claim commits between the guard read and the
-                    # reclaim read.  assign_task's write_txn (BEGIN IMMEDIATE) catches a
-                    # claim that appeared after the guard check — RuntimeError means the
-                    # task became running; refuse per-item (fail closed).
-                    if _task_has_reclaimable_claim(conn, tid):
-                        entry.update(ok=False, error=(
-                            "reclaim-reassign refused: this task is running but the request "
-                            "carried no run generation for it — refresh the board and "
-                            "re-select before reclaiming"))
-                    else:
-                        try:
-                            ok = kanban_db.assign_task(conn, tid, payload.assignee or None)
-                            if not ok:
-                                entry.update(ok=False, error="assign refused")
-                        except RuntimeError:
-                            entry.update(ok=False, error=(
-                                "reclaim-reassign refused: this task became running after "
-                                "the board snapshot — refresh and re-select before "
-                                "reclaiming"))
-                else:
-                    # Generation carried per task, or field absent (legacy unbound
-                    # contract): a stale ``expected_run_ids`` entry refuses THIS task's
-                    # reclaim-reassign instead of acting on its run.
-                    ok = kanban_db.reassign_task(
-                        conn, tid, payload.assignee or None, reclaim_first=True,
-                        expected_run_id=gen)
-                    if not ok:
-                        entry.update(ok=False, error=(
-                            "reassign refused: the reclaim did not prove the earlier "
-                            "attempt over (stale expected_run_ids entry or a live claim)"))
+                refusal = reclaim_and_reassign(conn, tid, payload.assignee or None, payload.expected_run_ids)
             else:
-                ok = kanban_db.assign_task(conn, tid, payload.assignee or None)
-                if not ok:
-                    entry.update(ok=False, error="assign refused")
+                refusal = None if kanban_db.assign_task(conn, tid, payload.assignee or None) else "assign refused"
         except RuntimeError as e:
-            entry.update(ok=False, error=str(e))
+            refusal = str(e)
+        if refusal is not None:
+            entry.update(ok=False, error=refusal)
     if payload.priority is not None:
         _set_priority(conn, tid, payload.priority, board)
     for wanted, apply, refused in _OVERRIDE_OPS:

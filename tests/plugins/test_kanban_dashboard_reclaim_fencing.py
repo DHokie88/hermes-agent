@@ -351,6 +351,31 @@ def test_bulk_reclaim_first_field_absent_legacy_unbound_preserved(client):
     assert row["claim_lock"] is None and row["assignee"] == "new"
 
 
+def test_bulk_assignee_refusal_names_its_cause_and_keeps_the_other_ops(client):
+    """Each refused assignee path reports its own cause, holds the claim, and does not stop
+    the rest of the patch: the priority in the same request still lands on every task."""
+    stale, run_stale, _d = _running_with_dead_worker("cause-stale")
+    omitted, _run, _d2 = _running_with_dead_worker("cause-omitted")
+    plain, _run3, _d3 = _running_with_dead_worker("cause-plain")
+    bound = client.post(BULK, json={
+        "ids": [stale, omitted], "assignee": "new", "reclaim_first": True, "priority": 7,
+        "expected_run_ids": {stale: run_stale + 999}})
+    unreclaimed = client.post(BULK, json={"ids": [plain], "assignee": "new", "priority": 7})
+    results = {e["id"]: e for r in (bound, unreclaimed) for e in r.json()["results"]}
+    assert "stale expected_run_ids entry" in results[stale]["error"]
+    assert "carried no run generation" in results[omitted]["error"]
+    assert "currently running" in results[plain]["error"]  # assign_task's own RuntimeError text
+    for tid in (stale, omitted, plain):
+        assert results[tid]["ok"] is False
+        row = _task_row(tid)
+        assert row["assignee"] == "worker" and row["claim_lock"] is not None
+        conn = _conn()
+        try:
+            assert kb.get_task(conn, tid).priority == 7
+        finally:
+            conn.close()
+
+
 # --- R5 TOCTOU: claim between guard check and assign (Critic t_b0994d2d shapes A/B) -----------
 
 class _StubCursor:
