@@ -104,7 +104,7 @@ def external_secrets_suppressed() -> bool:
       holds for a flag the subcommand's own parser would reject: the vault is never touched
       before argparse runs.
     """
-    if (os.environ.get("HERMES_NO_SECRETS") or "").strip().lower() in _NO_SECRETS_TRUTHY_VALUES:
+    if (os.environ.get("HERMES_NO_SECRETS") or "").strip().lower() in _NO_SECRETS_TRUTHY_VALUES:  # health: allow HX002 -- operator opt-out gate must be readable before config/dotenv resolve; a config.yaml setting cannot gate the loader that reads it (t_c10edbf5)
         return True
     return "--no-secrets" in sys.argv[1:]
 

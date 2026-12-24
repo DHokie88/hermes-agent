@@ -1398,6 +1398,42 @@ def _publish_staged_env(staged: dict, environ_before: dict) -> None:
             _release_bridge_claim(name)
 
 
+def _any_source_enabled(cfg: dict) -> bool:
+    """True when the secrets config has at least one source entry with ``enabled: true``.
+
+    Detect by *shape* (dict with enabled flag), not names, so plugin/test sources pass and a plain
+    dict entry never forces the crypto load. The registry import stays deferred until a source is
+    enabled — bitwarden eagerly loads cryptography._rust.pyd, which makes the Windows updater
+    self-lock before its preflight. An empty config has no enabled source.
+    """
+    return any(isinstance(v, dict) and v.get("enabled") is True for v in cfg.values())
+
+
+def _clear_unbacked_secret_source_writes(home_key: str, home_path: Path) -> None:
+    """No source is configured or enabled any more: whatever one wrote earlier is no longer backed
+    (#126982 review). A config READ failure keeps them — fail-open, same as the fetch-failure path."""
+    _revoke_secret_source_writes(home_path, keep=lambda _name, _source: False)
+    _publish_live_source_values(home_key, home_path, {})
+
+
+def _print_source_status_lines(report, cfg: dict, home_key: str) -> None:
+    """Print one process-global pass's status lines: each source's applied count, its error with the
+    remediation hint, and its warnings; then any precedence conflicts."""
+    for src in report.sources:
+        if src.applied:
+            print(f"  {src.label}: applied {len(src.applied)} "
+                  f"secret{'s' if len(src.applied) != 1 else ''}", file=sys.stderr)
+        if src.result.error:
+            print(f"  {src.label}: {src.result.error}", file=sys.stderr)
+            hint = _remediation_hint(src.name, src.result.error_kind, cfg, scope=home_key)
+            if hint:
+                print(f"  {src.label}: → {hint}", file=sys.stderr)
+        for warn in src.result.warnings:
+            print(f"  {src.label}: {warn}", file=sys.stderr)
+    for conflict in report.conflicts:
+        print(f"  Secret sources: {conflict}", file=sys.stderr)
+
+
 def _apply_external_secret_sources(home_path: Path) -> None:
     """Pull secrets from every enabled external source into env — AFTER dotenv (sources need .env bootstrap
     tokens), BEFORE Hermes reads credentials; failures never block startup. Precedence/conflicts/provenance
@@ -1425,20 +1461,12 @@ def _apply_external_secret_sources(home_path: Path) -> None:
         return
     # No source configured / enabled any more: whatever one wrote earlier is no longer backed (#126982
     # review). A config READ failure above keeps them — fail-open, same as the fetch-failure path below.
-    if not cfg:
-        _revoke_secret_source_writes(home_path, keep=lambda _name, _source: False)
-        _publish_live_source_values(home_key, home_path, {})
+    if not _any_source_enabled(cfg):
+        _clear_unbacked_secret_source_writes(home_key, home_path)
         return
 
     # Defer the registry import until a source is enabled — bitwarden eagerly loads cryptography._rust.pyd,
-    # which makes the Windows updater self-lock before its preflight. Detect by *shape* (dict with enabled
-    # flag), not names, so plugin/test sources pass and a plain dict entry never forces the crypto load.
-    any_enabled = any(isinstance(v, dict) and v.get("enabled") is True for v in cfg.values())
-    if not any_enabled:
-        _revoke_secret_source_writes(home_path, keep=lambda _name, _source: False)
-        _publish_live_source_values(home_key, home_path, {})
-        return
-
+    # which makes the Windows updater self-lock before its preflight.
     try:
         from agent.secret_sources.registry import apply_all, enabled_source_names
     except ImportError:
@@ -1508,19 +1536,7 @@ def _apply_external_secret_sources(home_path: Path) -> None:
         _SECRET_SOURCE_RESTORE_BY_HOME[home_key] = _applied_over_dotenv(report, values)
     _publish_live_source_values(home_key, home_path, values, report.sources)
 
-    for src in report.sources:
-        if src.applied:
-            print(f"  {src.label}: applied {len(src.applied)} "
-                  f"secret{'s' if len(src.applied) != 1 else ''}", file=sys.stderr)
-        if src.result.error:
-            print(f"  {src.label}: {src.result.error}", file=sys.stderr)
-            hint = _remediation_hint(src.name, src.result.error_kind, cfg, scope=home_key)
-            if hint:
-                print(f"  {src.label}: → {hint}", file=sys.stderr)
-        for warn in src.result.warnings:
-            print(f"  {src.label}: {warn}", file=sys.stderr)
-    for conflict in report.conflicts:
-        print(f"  Secret sources: {conflict}", file=sys.stderr)
+    _print_source_status_lines(report, cfg, home_key)
 
 
 def _record_released_bridge_claims(home_key: str, report, supplied: set[str], environ_before: dict) -> None:
