@@ -114,3 +114,42 @@ def test_e2e_policy_capped_read_and_legacy_other_route(monkeypatch, tmp_path):
     assert legacy.get("error") is None, legacy
     assert "route_capped" not in legacy
     assert len(legacy["content"]) > 6000
+
+
+def test_policy_custom_prefixed_identity_matches():
+    # The runtime may present the configured lane under its keyed custom
+    # identity (hermes_cli.providers' stable-custom form, or the collapse the
+    # registry applies elsewhere). The same route must still get its cap,
+    # registered and selected under the exact pid the session reports.
+    apply_route_read_cap_policy("custom:aorus-qwen-standby")
+    assert rrc.registered_route_read_caps() == {"custom:aorus-qwen-standby": 6000}
+    assert rrc.active_read_route() == "custom:aorus-qwen-standby"
+    assert rrc.route_cap_active() is True
+    assert rrc.resolve_read_cap_chars(lambda: 100_000) == 6000
+
+
+def test_policy_unrelated_custom_provider_deselects():
+    # Stripping the prefix must not create false matches: an unrelated custom
+    # provider still deselects (legacy budget), and the standby cap restores
+    # only when the standby identity returns.
+    apply_route_read_cap_policy("aorus-qwen-standby")
+    apply_route_read_cap_policy("custom:other-lane")
+    assert rrc.active_read_route() is None
+    assert rrc.route_cap_active() is False
+    apply_route_read_cap_policy("aorus-qwen-standby")
+    assert rrc.route_cap_active() is True
+
+
+def test_e2e_prefixed_identity_capped_read(monkeypatch, tmp_path):
+    _bind_local(monkeypatch, tmp_path)
+    target = tmp_path / "big.txt"
+    lines = [f"entry-{i:04d} " + ("payload-data " * 12) for i in range(1, 401)]
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    apply_route_read_cap_policy("custom:aorus-qwen-standby")
+    capped = _j(read_file_tool(str(target), task_id="t3c-prefixed"))
+    assert capped.get("error") is None, capped
+    assert capped.get("route_capped") is True
+    assert capped.get("read_route") == "custom:aorus-qwen-standby"
+    assert len(capped["content"]) <= 6000
+    assert capped.get("truncated") is True

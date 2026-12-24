@@ -42,11 +42,21 @@ def apply_route_read_cap_policy(provider_id: Any) -> None:
     (idempotent) and selected; any other provider deselects, so the legacy
     profile-wide budget answers every read. Callers wrap this in their own
     failure guard: a policy error must not break tool execution.
+
+    Identity forms: the runtime presents one configured route under two
+    stable identities — the bare config name and the keyed ``custom:<name>``
+    form (``hermes_cli.providers``' stable-custom identity;
+    ``agent_init._custom_provider_runtime_ids`` accepts both for the same
+    configured name). The table is matched under either form so the cap
+    fires whichever identity the session carries; registration and selection
+    stay self-consistent on the exact pid the session reports.
     """
     from tools.builtin.files import route_read_caps
 
     pid = str(provider_id or "").strip()
     cap = ROUTE_READ_CAP_POLICY.get(pid)
+    if cap is None and pid.startswith("custom:"):
+        cap = ROUTE_READ_CAP_POLICY.get(pid[len("custom:"):].strip())
     if cap is not None:
         route_read_caps.register_route_read_cap(pid, cap)
         route_read_caps.select_read_route(pid)
