@@ -117,3 +117,58 @@ def test_host_cap_still_counts_other_boards(kanban_home, all_assignees_spawnable
 
     assert not spawns
     assert not res.spawned
+
+
+def _running_on(board: str, assignee: str) -> None:
+    kb.create_board(board)
+    with kbc.connect(board=board) as conn:
+        tid = kb.create_task(conn, title=f"busy-on-{board}", assignee=assignee)
+        assert kb.claim_task(conn, tid) is not None
+
+
+@pytest.mark.parametrize("error", [OSError, RuntimeError, ValueError])
+def test_per_profile_count_fails_open_when_boards_cannot_be_listed(
+    kanban_home, monkeypatch, error,
+):
+    def boom(**_kwargs):
+        raise error("unreadable")
+
+    monkeypatch.setattr(kb, "list_boards", boom)
+
+    assert kbd.count_running_tasks_per_profile_other_boards() == {}
+
+
+@pytest.mark.parametrize("error", [OSError, RuntimeError, ValueError])
+def test_per_profile_count_survives_unresolvable_current_board(
+    kanban_home, monkeypatch, error,
+):
+    """With no current path to exclude, every listed board is still counted."""
+    _running_on("second", "alice")
+    real_path = kb.kanban_db_path
+
+    def path_for(board=None):
+        if board is None:
+            raise error("unresolvable")
+        return real_path(board=board)
+
+    monkeypatch.setattr(kb, "kanban_db_path", path_for)
+
+    assert kbd.count_running_tasks_per_profile_other_boards() == {"alice": 1}
+
+
+def test_per_profile_count_skips_a_broken_board_and_counts_the_rest(
+    kanban_home, monkeypatch,
+):
+    """A board whose open fails, with any error type, must not hide the others."""
+    _running_on("aaa-broken", "alice")
+    _running_on("second", "alice")
+    real_connect = kbc.connect
+
+    def connect(*args, board=None, **kwargs):
+        if board == "aaa-broken":
+            raise KeyError("unexpected migration failure")
+        return real_connect(*args, board=board, **kwargs)
+
+    monkeypatch.setattr(kbc, "connect", connect)
+
+    assert kbd.count_running_tasks_per_profile_other_boards() == {"alice": 1}

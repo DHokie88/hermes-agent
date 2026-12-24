@@ -17,7 +17,7 @@ import sys
 import time
 from dataclasses import dataclass
 from dataclasses import field
-from pathlib import Path  # noqa: F401 -- legacy re-export (pre-split import path)
+from pathlib import Path  # legacy re-export (pre-split import path)
 from typing import Any
 from typing import Callable
 from typing import Iterable
@@ -25,7 +25,7 @@ from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 
-from hermes_cli._startup_fast import project_root_str  # noqa: F401 -- legacy re-export (pre-split import path)
+from hermes_cli._startup_fast import project_root_str  # legacy re-export (pre-split import path)
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 
@@ -1935,11 +1935,11 @@ def count_running_tasks_per_profile_other_boards(
     """
     try:
         current_path = str(_kb.kanban_db_path(board=board).expanduser().resolve())
-    except Exception:
+    except (OSError, RuntimeError, ValueError):  # unresolvable path or bad slug
         current_path = None
     try:
         boards = _kb.list_boards(include_archived=False)
-    except Exception:
+    except (OSError, RuntimeError, ValueError):  # unreadable boards dir or metadata
         return {}
     totals: dict[str, int] = {}
     for meta in boards:
@@ -1963,7 +1963,7 @@ def count_running_tasks_per_profile_other_boards(
             finally:
                 with contextlib.suppress(Exception):
                     other.close()
-        except Exception:
+        except Exception:  # health: allow BLE001 -- connect() probes/migrates another board's file and can fail in any way; one bad board must not stop this tick
             continue
     return totals
 
