@@ -1387,6 +1387,15 @@ class AIAgent(
         The segment planner splits the batch into runs of parallel-safe calls (read-only, non-overlapping file
         targets, opted-in MCP) separated by sequential barriers, run in emission order.
         """
+        # Route-scoped read-cap wiring (kanban t_3caed4d7): apply the pinned-lane
+        # read_file cap policy in the context the tools actually run in. The
+        # selection tracks the session's current provider every round; a policy
+        # failure must never break tool execution (legacy budget then applies).
+        try:
+            from tools.builtin.files.route_cap_policy import apply_route_read_cap_policy
+            apply_route_read_cap_policy(getattr(self, "provider", None))
+        except Exception:
+            logger.debug("route read-cap policy skipped for this tool round", exc_info=True)
         tool_calls = assistant_message.tool_calls
         args = (assistant_message, messages, effective_task_id, api_call_count)
         self._executing_tools = True  # allow _vprint during tool execution even with stream consumers
