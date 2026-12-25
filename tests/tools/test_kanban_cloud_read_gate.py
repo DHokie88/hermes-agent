@@ -32,7 +32,7 @@ def board(monkeypatch, tmp_path):
     kb.init_db()
     conn = kbc.connect()
     try:
-        parent = kb.create_task(conn, title="parent card", assignee="other-profile")
+        parent = kb.create_task(conn, title="parent card", assignee="other-profile", body="PARENT-BODY")
         kb.claim_task(conn, parent)
         kb.complete_task(conn, parent, summary="PARENT-RESULT")
         worker = kb.create_task(conn, title="worker card", assignee="test-worker")
@@ -100,7 +100,45 @@ def test_cloud_worker_reads_direct_parent_summary_only(board, monkeypatch):
     out = json.loads(_show(board, board["parent"]))
     assert out["latest_summary"] == "PARENT-RESULT"
     assert "comments" not in out and "events" not in out and "runs" not in out
+    assert "PARENT-BODY" not in json.dumps(out)  # the parent's results, not the parent's card
     assert _is_refused(_attachments(board["parent"]))
+
+
+@pytest.mark.parametrize("scope", ["non_dispatcher_owned_context", "delegated_child_context"])
+def test_cron_job_or_helper_inside_a_cloud_worker_is_restricted(board, monkeypatch, scope):
+    """A worker's ``cronjob(action="run")`` may name the kanban toolset; its text goes to the same cloud."""
+    from agent import delegation_context
+    _provider(monkeypatch, "openrouter", "https://openrouter.ai/api/v1")
+    with getattr(delegation_context, scope)():
+        assert _is_refused(_show(board, board["other"]))
+        assert _is_refused(_attachments(board["other"]))
+
+
+def test_codex_app_server_tool_process_keeps_full_read(board):
+    """Under the codex_app_server runtime the tools run in this stdio subprocess, where no turn publishes."""
+    import asyncio
+    import os
+    import sys
+
+    pytest.importorskip("mcp")
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    root = Path(__file__).resolve().parents[2]
+    params = StdioServerParameters(
+        command=sys.executable, args=["-m", "agent.transports.hermes_tools_mcp_server"],
+        env={**os.environ, "PYTHONPATH": str(root)}, cwd=str(root))
+
+    async def show() -> str:
+        async with stdio_client(params) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                result = await session.call_tool("kanban_show", {"task_id": board["other"]})
+                return "".join(getattr(part, "text", "") for part in result.content)
+
+    text = asyncio.run(asyncio.wait_for(show(), 60))
+    assert not _is_refused(text), text[:300]
+    assert "UNRELATED-SECRET" in text
 
 
 @pytest.mark.parametrize("provider, base", [
@@ -156,6 +194,48 @@ CUSTOM = {"custom_providers": [{"name": "relay", "base_url": "http://127.0.0.1:1
 def test_spawn_prompt_scope(board, pin, model, fallbacks, whole_board):
     from hermes_cli.kanban_read_scope import launch_reads_board
     assert launch_reads_board(pin, {**CUSTOM, "model": model, "fallback_providers": fallbacks}) is whole_board
+
+
+@pytest.mark.parametrize("pin, older_text_in_prompt", [(None, True), ("openrouter", False)])
+def test_start_prompt_of_a_claimed_card_follows_its_pin(board, monkeypatch, pin, older_text_in_prompt):
+    """The gateway builds the spawn context; only the launch-policy assembly behind it is stubbed."""
+    from dataclasses import dataclass
+
+    from gateway import session_kanban
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli.profiles import resolve_profile_env
+
+    @dataclass(frozen=True)
+    class Policy:
+        source: str = "cli"
+        platform: str = "cli"
+        toolsets: tuple = ()
+        request_json: str = "{}"
+        kanban_json: str = ""
+
+    conn = kbc.connect()
+    try:
+        old = kb.create_task(conn, title="older card", assignee="default")
+        kb.claim_task(conn, old)
+        kb.complete_task(conn, old, summary="OLDER-CARD-TEXT")
+        card = kb.create_task(conn, title="new card", assignee="default")
+        if pin:
+            conn.execute("UPDATE tasks SET provider_override=? WHERE id=?", (pin, card))
+            conn.commit()
+        task = kb.claim_task(conn, card)
+    finally:
+        conn.close()
+    home = resolve_profile_env("default")
+    connection = SimpleNamespace(
+        native_owner=True, authority=SimpleNamespace(profile_id=home),
+        actor=SimpleNamespace(capabilities={"session:create"}, profile_id=home))
+    monkeypatch.setattr(session_kanban, "kanban_launch_policy", lambda *a, **kw: Policy())
+    params = {"board": "default", "task_id": card, "run_id": task.current_run_id, "claim_lock": task.claim_lock}
+    policy, _ = session_kanban.build_kanban_policy(connection, params, {"model": {"provider": "openai-codex"}})
+    prompt = json.loads(policy.kanban_json)["context"]
+    assert "new card" in prompt
+    assert ("OLDER-CARD-TEXT" in prompt) is older_text_in_prompt
 
 
 def test_unknown_provider_is_restricted(board, monkeypatch):

@@ -3905,15 +3905,12 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
 
 # --- Worker context builder (what a spawned worker sees) ---
 
-def build_worker_context(
-    conn: sqlite3.Connection, task_id: str, *, compact: bool = False, other_cards: bool = True,
-) -> str:
+def build_worker_context(conn: sqlite3.Connection, task_id: str, *, compact: bool = False, other_cards: bool = True) -> str:
     """Everything a worker should read about its task: header, body,
     attachments, prior attempts, done-parent handoffs, the assignee's recent
     work, comments. Lists are tail-capped. Fields are whole unless the result is
     over the tool-result limit, or *compact* is asked for; then each is char-capped (``_CTX_MAX_*``) and
-    says how to read the rest. ``other_cards=False`` leaves out the recent work: it quotes cards
-    that are neither this one nor its parents."""
+    says how to read the rest. ``other_cards=False`` leaves out the recent work (it quotes unrelated cards)."""
     task = get_task(conn, task_id)
     if not task:
         raise ValueError(f"unknown task {task_id}")

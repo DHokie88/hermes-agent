@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import sys
+from types import SimpleNamespace
 from typing import Annotated, Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -157,6 +158,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     # Keep Hermes' own banners off stdout (the MCP wire).
     os.environ.setdefault("HERMES_QUIET", "1")
     os.environ.setdefault("HERMES_REDACT_SECRETS", "true")
+    # Codex owns the loop here, so no Hermes turn publishes a route; only a Codex route selects this
+    # runtime, and without one kanban_show would refuse a Codex worker the board.
+    from agent.live_route import publish_live_route
+    publish_live_route(SimpleNamespace(provider="openai-codex"))
 
     try:
         server = _build_server()

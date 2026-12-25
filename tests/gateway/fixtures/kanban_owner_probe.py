@@ -44,7 +44,9 @@ class Model(BaseHTTPRequestHandler):
             continuation = has_result
             message = {'role': 'assistant', 'content': None, 'tool_calls': [{'index': 0, 'id': 'owned-complete',
                 'type': 'function', 'function': {'name': 'kanban_complete' if continuation else 'kanban_comment', 'arguments': json.dumps({'summary': 'Owned probe complete'} if continuation else {'body': 'Owned first turn'})}}]}
-            if not continuation:  # a second call in the same round: a local worker reads another card
+            # A second call in the same round: a local worker reads another card (only the owner probe
+            # creates one; the recovery probe reuses this model without it).
+            if not continuation and getattr(self.server, 'other_card', None):
                 message['tool_calls'].append({'index': 1, 'id': 'owned-show', 'type': 'function', 'function': {
                     'name': 'kanban_show', 'arguments': json.dumps({'task_id': self.server.other_card})}})
             finish = 'tool_calls'

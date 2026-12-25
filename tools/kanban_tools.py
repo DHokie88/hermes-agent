@@ -16,8 +16,10 @@ from contextlib import ExitStack, contextmanager
 from typing import Any, Callable, Optional
 
 from agent.delegation_context import owned_kanban_task
+from agent.live_route import live_route
 from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
+from hermes_cli.kanban_read_scope import route_reads_board
 from tools.registry import no_cache_check_fn, registry, tool_error
 from tools.results import DEFAULT_RESULT_SIZE_CHARS
 from hermes_cli.config import cfg_get, load_config
@@ -698,20 +700,16 @@ _READ_REFUSAL = (
 def _live_route_reads_board() -> bool:
     """Judges the route of the running turn, so a card's provider pin and a mid-run fallback count.
     No published route is an unknown provider: restricted."""
-    from agent.live_route import live_route
-    from hermes_cli.kanban_read_scope import route_reads_board
     route = live_route()
     return route is not None and route_reads_board(*route)
 
 
 def _worker_read_scope(kb, conn, tid: str) -> str:
-    """'all' for chats, delegated children, and workers on local/codex/anthropic providers.
-    Restricted cloud workers get 'own' (their card), 'parent' (a direct parent: summary only)
-    or 'none' (refused)."""
+    """'all' for chats and for workers on local/codex/anthropic routes. In a restricted cloud worker
+    everything it runs (also its helpers and in-process cron jobs, each judged by its own route) gets
+    'own' (the worker's card), 'parent' (a direct parent: results only) or 'none' (refused)."""
     env_tid = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
-    if not env_tid or not _is_dispatcher_owned_worker():
-        return "all"
-    if _live_route_reads_board():
+    if not env_tid or _live_route_reads_board():
         return "all"
     if tid == env_tid:
         return "own"
@@ -733,9 +731,9 @@ def _handle_show(args: dict, **kw) -> str:
             if scope == "parent":
                 task = _existing_task(kb, conn, tid)
                 return json.dumps({
-                    "task": _fields(task, _TASK_FIELDS),
+                    "task": _fields(task, ("id", "status", "completed_at", "result")),
                     "latest_summary": kb.latest_summary(conn, tid),
-                    "restricted": "direct parent: summary only"})
+                    "restricted": "direct parent: results only"})
     if not tid:
         # No dispatcher task in scope and no explicit id: the caller asked "what
         # should I be looking at". A chat profile cannot set HERMES_KANBAN_TASK,
