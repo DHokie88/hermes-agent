@@ -163,6 +163,35 @@ def test_the_pass_that_observes_a_failure_reruns_it_once_only_for_infra(attempt,
         assert steps == []
 
 
+def test_every_discovery_of_a_pass_reads_job_logs_through_the_callers_reader(monkeypatch):
+    """The rediscovery after a repair and the default channel head read take the same reader."""
+    from scripts.releases import channel_releases, docker, sequencer, stable
+
+    repaired = {"version": "0.21.5", "needs_retarget": True, "release_id": 7, "tag": "v0.21.5",
+                "commit": "a" * 40, "waivers": [], "auto_waived": [], "pending": [], "run_url": "", "retry": None,
+                "state": "green"}
+    found = iter([[repaired]])
+    readers = []
+
+    def discover(repository, run, *, read_log=None):
+        readers.append(read_log)
+        return next(found, [])
+
+    monkeypatch.setattr(sequencer, "discover", discover)
+    monkeypatch.setattr(stable, "edit_draft_release", lambda *a, **kw: None)
+    monkeypatch.setattr(stable, "publish_release_draft", lambda *a, **kw: None)
+    monkeypatch.setattr(channel_releases, "stable_head_version", lambda env: None)
+    monkeypatch.setattr(docker, "stable_alias_digest", lambda: None)
+
+    def read_log(job_id):
+        return ""
+
+    assert sequencer.reconcile({"GITHUB_REPOSITORY": "example/project"}, run=lambda argv: "",
+                               read_log=read_log, advance_head=lambda record: None) == []
+    # First look, after the repair, for the channel head, and the final check.
+    assert readers == [read_log] * 4
+
+
 def test_a_succeeded_run_is_green_only_with_its_draft():
     from scripts.releases.sequencer import classify_final_release, classify_runs
 

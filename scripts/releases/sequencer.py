@@ -711,10 +711,10 @@ def reconcile(env: dict, *, run=output, read_head=None, advance_head=None,
                                              run=run)
     if any(record["needs_retarget"] for record in records):
         with group("Rediscover after repair"):
-            records = discover(repository, run)
+            records = discover(repository, run, read_log=read_log)
 
     read_head = read_head or (lambda: channel_head(
-        channel_releases.stable_head_version(env), discover(repository, run),
+        channel_releases.stable_head_version(env), discover(repository, run, read_log=read_log),
         docker.stable_alias_digest()))
     with group("Read the stable channel head"):
         head = read_head()
