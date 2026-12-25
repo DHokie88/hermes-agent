@@ -1162,12 +1162,16 @@ def _safe_loss_detail(detail):
     if not isinstance(detail, str):
         return None
     parts = detail.split(' ')
-    if len(parts) == 2:
-        head, token = parts
-        return detail if head.isidentifier() and token in _LOSS_DETAIL_TOKENS else None
-    if len(parts) == 1:
-        return detail if parts[0].isidentifier() else None
-    return None
+    if len(parts) not in (1, 2):
+        return None
+    head = parts[0]
+    # The head must be an exception class name, not any identifier: a credential-shaped
+    # identifier (sk_live_...) is not an error class.
+    if not (head.isidentifier() and head.endswith(('Error', 'Exception'))):
+        return None
+    if len(parts) == 2 and parts[1] not in _LOSS_DETAIL_TOKENS:
+        return None
+    return detail
 
 
 def _card_id(policy):
