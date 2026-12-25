@@ -27,7 +27,7 @@ def merges(tmp_path, monkeypatch):
     monkeypatch.setattr(pc, "get_catalog_dir", lambda: tree)
     monkeypatch.setattr(pc, "_in_tree_catalog_time", None)
     monkeypatch.setattr(pc, "_last_download", None)
-    monkeypatch.setattr(pc, "_platform_entries", (None, []), raising=False)  # one test = one process start
+    monkeypatch.setattr(pc, "_platform_entries", {}, raising=False)  # one test = one process start
     monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)
     calls: list[int] = []
     real = pc.entries_from_live_payload
@@ -67,6 +67,15 @@ def test_profiles_with_the_same_catalog_share_one_merge(merges, pending):
     # A profile whose own copy differs gets its own answer, also right after the shared one.
     assert [e.name for e in pending("e", chat, _raw("other", "OTHER_TOKEN"))] == ["chat", "other"]
     assert [e.name for e in pending("f", chat, tool)] == ["chat"]
+
+
+def test_profiles_with_alternating_catalogs_merge_each_content_once(merges, pending):
+    """Profiles that downloaded at different times hold different publications, in any order."""
+    chat, other = _raw("chat", "CHAT_TOKEN"), _raw("other", "OTHER_TOKEN")
+    for name in ("a", "b", "c"):
+        assert [e.name for e in pending(f"{name}1", chat)] == ["chat"]
+        assert [e.name for e in pending(f"{name}2", chat, other)] == ["chat", "other"]
+    assert len(merges) == 2
 
 
 def test_a_changed_in_tree_entry_is_seen(merges, pending, monkeypatch):

@@ -907,8 +907,10 @@ def load_catalog_live() -> list[PluginCatalogEntry]:
     return [dataclasses.replace(e, shipped_fallback=True) for e in load_catalog()]
 
 
-# The last merged catalog's platform entries, with the version of the content they were merged from.
-_platform_entries: tuple[Optional[tuple[str, str, str]], list[PluginCatalogEntry]] = (None, [])
+# Merged catalogs' platform entries by the version of the content they were merged from. More than one:
+# profiles download at different times and each publication is stamped, so their copies alternate.
+_platform_entries: dict[tuple[str, str, str], list[PluginCatalogEntry]] = {}
+_PLATFORM_ENTRIES_MAX = 8
 
 
 def _tree_version() -> str:
@@ -942,18 +944,19 @@ def load_platform_entries(*, allow_network: bool) -> list[PluginCatalogEntry]:
     """The catalog's ``category: platform`` entries: :func:`load_catalog_live`, or without *allow_network* the
     fresh on-disk cache, else the in-tree catalog. A gateway start asks once per served profile, and merging
     thousands of entries each time (plus the garbage collections that sets off) held every bot back: a home
-    whose copy has the same content as the last one gets copies of that answer."""
-    global _platform_entries
+    whose copy has the same content as an earlier one gets copies of that answer."""
     version = _merged_version(allow_network=allow_network)
-    kept_for, kept = _platform_entries
-    if version is not None and version == kept_for:
+    kept = _platform_entries.get(version) if version is not None else None
+    if kept is not None:
         return [entry.clone() for entry in kept]
     merged = load_catalog_live() if allow_network else load_catalog_cached()
     fallback = merged is None or any(entry.shipped_fallback for entry in merged)
     platforms = [entry for entry in (load_catalog() if merged is None else merged) if entry.category == "platform"]
     # Not kept: an answer without the cached document, or one whose sources changed while it was built.
     if version is not None and not fallback and version == _merged_version(allow_network=False):
-        _platform_entries = (version, [entry.clone() for entry in platforms])
+        if len(_platform_entries) >= _PLATFORM_ENTRIES_MAX:
+            _platform_entries.clear()
+        _platform_entries[version] = [entry.clone() for entry in platforms]
     return platforms
 
 
