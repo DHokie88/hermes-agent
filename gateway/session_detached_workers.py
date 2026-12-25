@@ -164,7 +164,11 @@ def _retry_resume_slots(authority):
 
 
 def _owner_stopping(authority):
-    return authority.retiring or getattr(authority.runner, '_draining', False)
+    # ``_draining`` is cleared again at the very end of a stop (run_shutdown._stop_persist_exit_state)
+    # while the process lives on for seconds. ``_stop_guard_entered`` stays set for the whole stop, so a
+    # check that was asleep when the stop began reads nothing when it wakes after the store closed.
+    return (authority.retiring or getattr(authority.runner, '_draining', False)
+            or getattr(authority.runner, '_stop_guard_entered', False))
 
 
 def _wake_released(authority, session_id):
