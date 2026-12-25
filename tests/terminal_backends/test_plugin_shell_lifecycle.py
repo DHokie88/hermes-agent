@@ -1,6 +1,7 @@
 """Sandbox lifecycle the shells own: background refusal, teardown order, hidden directories, argv-prefix backends."""
 
 import gc
+import json
 import shlex
 import shutil
 import subprocess
@@ -265,6 +266,35 @@ def test_kill_and_stream_clients_get_the_sessions_environment_outside_its_scope(
         assert run_in(shell, ["echo", "ok"]).stdout == b"ok\n"
     finally:
         shell.cleanup()
+
+
+def test_plugin_shell_clients_never_carry_hermes_credentials(tmp_path: Path, monkeypatch) -> None:
+    """The command, kill, stream and cleanup clients of a plugin shell get the session's allowlisted
+    environment: a credential the Hermes process holds never reaches them (review fix for t_7aafed2d)."""
+    planted = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OP_SESSION_FAKEREVIEW")
+    for name in planted:
+        monkeypatch.setenv(name, "FAKE-REVIEW-VALUE")
+    bin_dir, record = tmp_path / "session-bin", tmp_path / "clients.jsonl"
+    bin_dir.mkdir()
+    client = bin_dir / "session-only-client"
+    client.write_text(
+        f"#!{sys.executable}\nimport json, os, sys\n"
+        f"with open({str(record)!r}, 'a') as f: f.write(json.dumps(dict(os.environ)) + '\\n')\n"
+        "os.execvp(sys.argv[1], sys.argv[1:])\n")
+    client.chmod(0o755)
+    backend = Prefixed()
+    backend.exec_prefix = lambda **_: ("session-only-client",)
+    with client_env_scope({"PATH": f"{bin_dir}:/usr/bin:/bin"}):
+        shell = _open(backend, tmp_path)
+        shell.execute("sleep 60 & wait", timeout=2)
+    try:
+        assert open_stream(shell, ["cat"]).communicate(b"ping", timeout=20)[0] == b"ping"
+        assert run_in(shell, ["echo", "ok"]).stdout == b"ok\n"
+    finally:
+        shell.cleanup()
+    envs = [json.loads(line) for line in record.read_text().splitlines()]
+    assert len(envs) >= 3, envs
+    assert [sorted(k for k in planted if k in env) for env in envs] == [[]] * len(envs)
 
 
 def test_a_stopped_prefixed_sandbox_is_a_connection_error_not_a_host_command(tmp_path: Path) -> None:
