@@ -1461,6 +1461,20 @@ class AuthorityConnection:
                 if exc.reason == 'storage_unavailable':
                     return
                 raise
+            except RuntimeError:
+                # The entry guard is a point-in-time check: a teardown that began after it can
+                # close the handle while this read is in flight -- the race behind the incident's
+                # traceback. That case gets the entry guard's verdict: the handle is closed and
+                # the authority retired, so the teardown settled this run and there is nothing
+                # left to stop. A RuntimeError on a live handle (a real store failure), or on an
+                # authority that never retired, is re-raised and logged as before -- nothing is
+                # suppressed.
+                try:
+                    persistence.require_open()
+                except RuntimeError:
+                    if getattr(self.authority, 'retired', False):
+                        return
+                raise
             if policy.get('source') != 'oneshot':
                 return
             # Recheck after awaiting the receipt read: a new viewer may have attached meanwhile.

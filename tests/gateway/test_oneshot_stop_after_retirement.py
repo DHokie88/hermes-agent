@@ -82,3 +82,69 @@ async def test_a_retained_ownership_still_stops_an_orphaned_oneshot(tmp_path, mo
         assert stopped == [(ref.session_id, {'execution_generation': 7})]
     finally:
         close_stores_under(authority.persistence.scope.profile_dir)
+
+
+@pytest.mark.asyncio
+async def test_a_receipt_read_that_outruns_the_teardown_does_not_traceback(
+    tmp_path, monkeypatch, caplog
+):
+    """Review of t_be05866d (PM question 2): the entry guard is a point-in-time check, so a
+    client_gone that entered before the teardown began can still have its receipt read land
+    after the handle closed. That race gets the entry guard's verdict -- the retired teardown
+    settled the run -- instead of the incident's 'persistence handle used after close'
+    traceback. Red on the first fix (no catch: the warning appears); green with the surgical
+    catch."""
+    _runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
+    try:
+        def receipt_mid_teardown(session_id):
+            # The teardown marks retired and closes the handle while the read is in flight.
+            authority.retired = True
+            authority.persistence.close()
+            raise RuntimeError('persistence handle used after close')
+
+        monkeypatch.setattr(authority.persistence.bindings, 'receipt', receipt_mid_teardown)
+        conn = _connection(authority)
+        with caplog.at_level(logging.WARNING, logger='gateway.session_controls'):
+            await conn._stop_orphaned_oneshot(ref, None)
+        assert 'client_gone stop failed' not in caplog.text
+    finally:
+        close_stores_under(authority.persistence.scope.profile_dir)
+
+
+@pytest.mark.asyncio
+async def test_a_real_receipt_failure_is_still_logged(tmp_path, monkeypatch, caplog):
+    """The catch is surgical: a RuntimeError on a LIVE handle (a real store failure) is re-raised
+    and logged as before -- the fix removes the closed-handle traceback, not real failures.
+    Green on base, on the first fix and here: it pins that the catch does not over-swallow."""
+    _runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
+    try:
+        def receipt_real_failure(session_id):
+            raise RuntimeError('database disk image is malformed')
+
+        monkeypatch.setattr(authority.persistence.bindings, 'receipt', receipt_real_failure)
+        conn = _connection(authority)
+        with caplog.at_level(logging.WARNING, logger='gateway.session_controls'):
+            await conn._stop_orphaned_oneshot(ref, None)
+        assert 'client_gone stop failed' in caplog.text
+    finally:
+        close_stores_under(authority.persistence.scope.profile_dir)
+
+
+@pytest.mark.asyncio
+async def test_a_closed_handle_without_retirement_is_still_logged(tmp_path, monkeypatch, caplog):
+    """The catch keys off BOTH the closed handle and 'retired': a handle closed outside a
+    completed teardown (retired never set) is not 'nothing left to stop' -- the failure is
+    re-raised and logged as before."""
+    _runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
+    try:
+        def receipt_closed_not_retired(session_id):
+            authority.persistence.close()  # closed WITHOUT retiring/retired
+            raise RuntimeError('persistence handle used after close')
+
+        monkeypatch.setattr(authority.persistence.bindings, 'receipt', receipt_closed_not_retired)
+        conn = _connection(authority)
+        with caplog.at_level(logging.WARNING, logger='gateway.session_controls'):
+            await conn._stop_orphaned_oneshot(ref, None)
+        assert 'client_gone stop failed' in caplog.text
+    finally:
+        close_stores_under(authority.persistence.scope.profile_dir)
