@@ -12,6 +12,8 @@ auto-approving via ``execute_code``, which auto-approves in non-gateway mode).
 that decision deterministic and explicit.
 """
 
+from unittest.mock import patch
+
 import pytest
 
 import approval.gate as approval_module
@@ -326,3 +328,23 @@ class TestDaemonOneshotTurns:
             with finite_turn_scope(False, unattended=True):
                 assert approval_module.check_execute_code_guard("import os", "local")["approved"]  # headless default
                 assert not approval_module._yolo_active()
+
+
+class TestRefusalClosesTheOtherRoutes:
+    """A refused worker used to carry the same code from a heredoc to execute_code and be refused there again."""
+
+    @pytest.mark.parametrize("command", ["python3 -c 'print(1)'", "python3 <<'EOF'\nprint(1)\nEOF", "rm -rf build"])
+    def test_command_refusal(self, monkeypatch, command):
+        monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+        with patch("approval.context._get_single_query_approval_mode", return_value="deny"):
+            result = check_all_command_guards(command, "local")
+        assert not result["approved"]
+        assert "Do not move it to another tool or a file" in result["message"]
+        assert "report it undone" in result["message"]
+
+    def test_execute_code_refusal(self, monkeypatch):
+        monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+        with patch("approval.context._get_single_query_approval_mode", return_value="deny"):
+            result = approval_module.check_execute_code_guard("import os", "local")
+        assert not result["approved"]
+        assert "Do not move the code to another tool or a file" in result["message"]

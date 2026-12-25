@@ -998,8 +998,8 @@ class _Unattended:
 
     @property
     def exec_tail(self) -> str:
-        return (f"{self.clause[0].upper()}{self.clause[1:]}. Use normal tools "
-                f"instead, or set approvals.{self.cfg_key}: approve only if {self.trust}.")
+        return (f"{self.clause[0].upper()}{self.clause[1:]}. Do not move the code to another tool or a file; use "
+                f"read_file, search_files or patch, or set approvals.{self.cfg_key}: approve only if {self.trust}.")
 
 
 _SINGLE_QUERY_CTX = _Unattended(
@@ -1128,7 +1128,7 @@ def _unattended_deny(command: str, ctx: _Unattended) -> dict | None:
         return None
 
     def block(subject: str, noun: str = "dangerous commands",
-              advice: str = "Find an alternative approach that avoids this command.") -> dict:
+              advice: str = "Do not move it to another tool or a file; do without it or report it undone.") -> dict:
         return {"approved": False, "message": ctx.block_message(subject, noun=noun, advice=advice)}
 
     pending = _unapproved_findings(command, _is_permanently_approved)
