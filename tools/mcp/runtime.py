@@ -532,18 +532,20 @@ def _reregister_orphaned_adopters() -> None:
                 reset_hermes_home_override(home_token)
 
 
-def shutdown_mcp_servers(*, scope: Optional[str] = None, names: Optional[set] = None, timeout: float = 15.0):
+def shutdown_mcp_servers(
+    *, scope: Optional[str] = None, names: Optional[set] = None, timeout: float = 15.0, close_grace: Optional[float] = None
+):
     """Shut down MCP servers cleanly.
 
     Passing neither ``scope`` nor ``names`` stops every server across all scopes.
     Passing ``scope=None`` with ``names={...}`` stops only the named unscoped servers;
     passing a concrete ``scope`` restricts shutdown to that profile scope.
 
-    Each server's close is bounded on its own (``_MCP_SHUTDOWN_CLOSE_GRACE_SECONDS``): a server
-    that does not answer is left registered so ``owned_mcp_server_names`` still names it and the
-    trailing pass reaps its process, while every server that did answer is forgotten as it finishes.
-    One stuck server therefore costs only itself — it neither holds the batch to ``timeout`` nor is
-    it named together with the servers that closed.
+    ``close_grace`` is for the gateway stop: a server that has not closed by then is cut off and
+    left registered, so ``owned_mcp_server_names`` names it alone and the trailing pass reaps its
+    process. Every other caller (reload, reconnect, profile removal) leaves it unset and waits up to
+    ``timeout``: a slow server cut off there would stay registered, half closed, and the discovery
+    that follows would skip it as already connected.
     """
     wildcard = scope is None and names is None
     with _store.lock:
@@ -578,30 +580,15 @@ def shutdown_mcp_servers(*, scope: Optional[str] = None, names: Optional[set] = 
             _store.adopted_identities.pop(key, None)
 
     if servers_snapshot:
-        # Each server's close is bounded on its own. The servers that answer within the grace are
-        # forgotten as they finish; one that does not answer is left registered so the trailing pass
-        # names it and reaps its process. asyncio.wait — not gather — is what makes a stuck server
-        # cost only itself: gather must wait for every coroutine, and a server whose close will not
-        # return holds the whole batch to the budget and is named together with the four that already
-        # closed (the live stop lost its full 5s that way). wait() stops at the grace without
-        # cancelling-and-blocking, so the pass returns on time; the unanswered close tasks are
-        # cancelled here and their processes are reaped by the loop drain.
-        grace = min(timeout, _models._MCP_SHUTDOWN_CLOSE_GRACE_SECONDS)
-
+        # asyncio.wait, not gather: gather returns only when every close did, so one stuck server had
+        # the ones that already closed named with it. wait() also stops at the grace without blocking
+        # on the cancellation; the loop drain winds the cut-off closes down and reaps their processes.
         async def _shutdown():
-            async def _close_one(server: Any) -> None:
-                try:
-                    await server.shutdown()
-                except Exception as exc:
-                    logger.debug("Error closing MCP server '%s': %s", server.name, exc)
-
-            task_to_key = {}
-            tasks = []
-            for key, server in zip(selected, servers_snapshot):
-                task = asyncio.ensure_future(_close_one(server))
-                task_to_key[task] = key
-                tasks.append(task)
-            done, pending = await asyncio.wait(tasks, timeout=grace)
+            task_to_key = {asyncio.ensure_future(server.shutdown()): key for key, server in zip(selected, servers_snapshot)}
+            done, pending = await asyncio.wait(task_to_key, timeout=close_grace)
+            for task in done:
+                if not task.cancelled() and (exc := task.exception()) is not None:
+                    logger.debug("Error closing MCP server '%s': %s", _key_name(task_to_key[task]), exc)
             with _store.lock:
                 for task in done:
                     key = task_to_key[task]

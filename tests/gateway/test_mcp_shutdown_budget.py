@@ -48,7 +48,7 @@ async def test_thirty_profiles_one_stuck_server_ends_in_budget_and_last_pass_run
     release = threading.Event()
     lock = threading.Lock()
 
-    def fake_shutdown(*, scope=None, names=None, timeout=15.0):
+    def fake_shutdown(*, scope=None, names=None, timeout=15.0, close_grace=None):
         start = time.monotonic()
         if scope is not None and scope.endswith("p00"):
             release.wait(30)  # one server that never closes within any pass
@@ -85,7 +85,7 @@ async def test_done_only_when_no_profile_pass_is_still_running(tmp_path, monkeyp
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "launch"))
     release = threading.Event()
 
-    def fake_shutdown(*, scope=None, names=None, timeout=15.0):
+    def fake_shutdown(*, scope=None, names=None, timeout=15.0, close_grace=None):
         if scope is not None and scope.endswith("p00"):
             release.wait(reap_s)  # the last pass, with nothing left to close, returns at once
 
@@ -116,7 +116,7 @@ async def test_each_pass_reads_its_own_profile_and_the_last_pass_the_launch_prof
     together = threading.Barrier(len(homes))
     seen: dict[str, tuple] = {}
 
-    def fake_shutdown(*, scope=None, names=None, timeout=15.0):
+    def fake_shutdown(*, scope=None, names=None, timeout=15.0, close_grace=None):
         if scope is not None:
             together.wait(5)  # every profile pass is inside its own scope at the same time
         seen[Path(scope).name if scope else "last"] = (get_hermes_home().name, get_secret("MCP_STOP_PROBE"))
@@ -225,7 +225,7 @@ def test_one_stuck_server_among_five_is_named_alone_and_the_others_are_forgotten
                 store.servers[(scope, name)] = srv
                 store.scope_keys[(scope, name)] = scope
         t0 = time.monotonic()
-        shutdown_mcp_servers(scope=scope, timeout=4.0)
+        shutdown_mcp_servers(scope=scope, timeout=4.0, close_grace=2.0)
         elapsed = time.monotonic() - t0
         named = owned_mcp_server_names(scope)
         still_registered = {name for name in [*good, stuck] if (scope, name) in store.servers}
@@ -234,3 +234,27 @@ def test_one_stuck_server_among_five_is_named_alone_and_the_others_are_forgotten
     assert still_registered == {stuck}, f"servers still registered after the pass: {sorted(still_registered)}"
     # A server that never answers is cut at the close grace, not held to the whole budget.
     assert elapsed < 3.5, f"one stuck server consumed {elapsed:.2f}s of the 4s budget"
+
+
+def test_a_slow_server_is_closed_and_forgotten_outside_the_gateway_stop(monkeypatch):
+    """A reload waits for a slow close; cut off, the server would stay registered and not reconnect."""
+    monkeypatch.setattr("tools.mcp.models._MCP_SHUTDOWN_CLOSE_GRACE_SECONDS", 0.05)
+    scope, closed = "/probe/reload", threading.Event()
+
+    class SlowServer:
+        name = "slow"
+
+        async def shutdown(self):
+            await asyncio.wait([asyncio.ensure_future(asyncio.Event().wait())], timeout=0.3)
+            closed.set()
+
+    store = get_runtime_store()
+    with reset_mcp_state():
+        _ensure_mcp_loop()
+        with store.lock:
+            store.servers[(scope, "slow")] = SlowServer()
+            store.scope_keys[(scope, "slow")] = scope
+        shutdown_mcp_servers(scope=scope)
+        registered = (scope, "slow") in store.servers
+    assert closed.is_set(), "the slow close was cut off"
+    assert not registered, "a half-closed server stayed registered; the reload would skip it"

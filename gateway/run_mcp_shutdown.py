@@ -14,12 +14,12 @@ logger = logging.getLogger("gateway.run")
 def _close_profile_servers(profile_name: str, profile_home: Path, timeout: float) -> None:
     """Close one profile's servers under its own runtime scope; name the ones that did not close."""
     from gateway.run import _profile_runtime_scope
-    from tools.mcp.models import current_registry_scope
+    from tools.mcp.models import _MCP_SHUTDOWN_CLOSE_GRACE_SECONDS, current_registry_scope
     from tools.mcp.runtime import owned_mcp_server_names, shutdown_mcp_servers
     try:
         with _profile_runtime_scope(Path(profile_home), hydrate_secrets=False):
             scope = current_registry_scope()
-            shutdown_mcp_servers(scope=scope, timeout=timeout)
+            shutdown_mcp_servers(scope=scope, timeout=timeout, close_grace=min(timeout, _MCP_SHUTDOWN_CLOSE_GRACE_SECONDS))
             stuck = owned_mcp_server_names(scope)
         if stuck:
             logger.warning("MCP server(s) %s of profile '%s' did not close within %.1fs; the last pass ends them",
@@ -30,6 +30,7 @@ def _close_profile_servers(profile_name: str, profile_home: Path, timeout: float
 
 def _close_all_servers(profile_homes: list, timeout: float) -> None:
     """Profile passes side by side, then the wildcard pass with what they left of ``timeout``."""
+    from tools.mcp.models import _MCP_SHUTDOWN_CLOSE_GRACE_SECONDS
     from tools.mcp.runtime import shutdown_mcp_servers
     from tui_gateway.launch_profile_policy import launch_profile_scope_if_multiplexed
     reserve = min(1.0, timeout / 2)
@@ -49,7 +50,8 @@ def _close_all_servers(profile_homes: list, timeout: float) -> None:
         logger.warning("MCP shutdown pass(es) still running after %.1fs: %s", timeout - reserve, ", ".join(wedged))
     try:
         with launch_profile_scope_if_multiplexed():
-            shutdown_mcp_servers(timeout=max(reserve, started + timeout - time.monotonic()))
+            left = max(reserve, started + timeout - time.monotonic())
+            shutdown_mcp_servers(timeout=left, close_grace=min(left, _MCP_SHUTDOWN_CLOSE_GRACE_SECONDS))
     except Exception:
         logger.debug("MCP shutdown raised", exc_info=True)
     # The last pass returns at once when a profile pass already took the idle loop, though that one
