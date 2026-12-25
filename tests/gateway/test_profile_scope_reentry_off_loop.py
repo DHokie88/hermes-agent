@@ -346,12 +346,56 @@ def _published_from_staging(homes) -> None:
     staging.rename(homes.coder)
 
 
+def _published_from_another_profile(homes) -> None:
+    """As ``rename_profile`` does it: a tree written under its old name takes this one."""
+    from hermes_cli.profiles_initialization import publish_staging
+    homes.coder.rename(homes.root / "profiles" / "gone")
+    _save(homes.neighbour)
+    publish_staging(homes.neighbour, homes.coder, FileExistsError)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("replace", [_made_again, _published_from_staging])
+@pytest.mark.parametrize("replace", [_made_again, _published_from_staging, _published_from_another_profile])
 async def test_a_profile_made_again_at_the_same_path_retires_the_prepared_scope(served, replace):
     async with _async_profile_runtime_scope(served.coder):
         assert prepared_for(served.coder) is not None
         await asyncio.to_thread(replace, served)
+        assert prepared_for(served.coder) is None
+
+
+def _own_env(homes) -> None:
+    (homes.coder / ".env").unlink()
+    _save(homes.coder)
+
+
+def _own_directory(homes) -> None:
+    homes.coder.unlink()
+    homes.coder.mkdir()
+    _save(homes.coder)
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("linked, replace", [(".env", _own_env), ("", _own_directory)])
+async def test_a_link_replaced_by_the_profiles_own_file_retires_the_prepared_scope(served, tmp_path, linked, replace):
+    link = served.coder / linked
+    link.rename(tmp_path / "elsewhere")
+    link.symlink_to(tmp_path / "elsewhere")
+    async with _async_profile_runtime_scope(served.coder):
+        assert prepared_for(served.coder) is not None
+        await asyncio.to_thread(replace, served)
+        assert prepared_for(served.coder) is None
+
+
+@pytest.mark.asyncio
+async def test_a_full_write_table_revives_no_retired_scope(served, monkeypatch):
+    from hermes_cli import write_generation
+    async with _async_profile_runtime_scope(served.coder):
+        await asyncio.to_thread(_save, served.coder)
+        assert prepared_for(served.coder) is None
+        monkeypatch.setattr(write_generation, "_FILES_MAX", 0)
+        _save(served.neighbour)
+        assert not write_generation._files
         assert prepared_for(served.coder) is None
 
 

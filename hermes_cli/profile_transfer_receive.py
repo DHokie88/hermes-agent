@@ -252,8 +252,10 @@ def publish_new(staging: Path, profile_dir: Path, exists_error: Callable[[], Exc
     after the name check (a plain rename would replace that): a no-replace rename where the OS has one,
     else a refusal when the destination exists at all, then ``publish_staging``'s rename and race rules."""
     from hermes_cli.profiles_initialization import publish_staging
+    from hermes_cli.write_generation import note_write
     try:
         if _rename_noreplace(staging, profile_dir):
+            note_write(None)  # as publish_staging does
             return
     except FileExistsError as exc:
         raise exists_error() from exc

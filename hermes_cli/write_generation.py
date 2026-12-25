@@ -4,8 +4,9 @@ A write to a named profile's own file retires only the scopes built from that fi
 retires all of them: the root and launch homes' files, a file reached through a symlink, any other
 path, a write published to the process environment, and a writer that cannot name what it changed.
 
-A file is known by its directory's identity and name, so another spelling of a home is the same file, and
-by its own identity, so is one shared by hard link or bind mount and rewritten in place.
+A file is known by its directory's identity and name, so another spelling of a home is the same file; by
+its path as given and resolved, so is one made again there; and by its own identity, so is one shared by
+bind mount and rewritten in place.
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ _LOCK = threading.Lock()
 _latest = 0  # the number of the newest write; numbers are never reused
 _shared = 0  # the newest write that retires every home
 _files: dict[tuple, int] = {}  # file identity -> the newest write to it
-_own: dict[tuple, tuple] = {}  # written directory entry -> the file's own identity after that write
+_FILES_MAX = 4096  # every atomic write adds the new file's identity
 
 # (file identities, or None when the home's files cannot be identified; (shared, newest to any of them))
 Generation = tuple[Optional[tuple], tuple[int, int]]
@@ -30,8 +31,10 @@ def _identities(path: str) -> list[tuple]:
     """The keys *path* is known by, symlinks followed. ``OSError`` when its directory cannot be read."""
     real = os.path.realpath(path)
     parent = os.stat(os.path.dirname(real))
-    # The path too: a profile deleted or renamed and made again is a new directory at the same path.
-    keys: list[tuple] = [(parent.st_dev, parent.st_ino, os.path.basename(real).casefold()), (os.path.normcase(real),)]
+    # The paths too: a profile deleted or renamed and made again is a new directory at the same path, and
+    # a symlink replaced by a file or directory of its own is known only by the path before resolving it.
+    keys: list[tuple] = [(parent.st_dev, parent.st_ino, os.path.basename(real).casefold()), (os.path.normcase(real),),
+                         (os.path.normcase(os.path.abspath(path)),)]
     try:
         own = os.stat(real)
     except FileNotFoundError:
@@ -76,11 +79,11 @@ def note_write(path: str | os.PathLike[str] | None) -> None:
         _latest += 1
         if keys is None:
             _shared = _latest
-        else:  # an atomic write makes a new file: forget the one it replaced, or the table only grows
-            if (replaced := _own.pop(keys[0], None)) is not None:
-                _files.pop(replaced, None)
-            _own.update((keys[0], own) for own in keys[2:])
+        else:
             _files.update(dict.fromkeys(keys, _latest))
+            if len(_files) > _FILES_MAX:  # forgetting one number could revive a record it retired: retire them all
+                _files.clear()
+                _shared = _latest
 
 
 def _marks(keys: Optional[tuple]) -> tuple[int, int]:

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import hermes_yaml
+from hermes_cli.write_generation import note_write
 
 
 def clone_staging_dir(profile_dir: Path) -> Path:
@@ -45,6 +46,7 @@ def publish_staging(staging: Path, profile_dir: Path, exists_error: Callable[[],
         if not lost:
             raise
         raise exists_error() from exc
+    note_write(None)  # files written under another name are now this profile's
 
 
 def discard_unpublished_vault_key(ref: Optional[dict]) -> None:
