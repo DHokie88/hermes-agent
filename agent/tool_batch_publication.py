@@ -241,9 +241,12 @@ class ConcurrentBatchLanding:
         if rebuilt["content"] == before:
             return
         row["content"] = rebuilt["content"]
-        if row.get(_DB_PERSISTED_MARKER) and not te.sync_rewritten_tool_rows(self.agent, [row], [before]):
+        # The replaced text needs no copy: a note is added to it, a stub names the identical result before it.
+        if row.get(_DB_PERSISTED_MARKER) and (
+                refused := te.sync_rewritten_tool_rows(self.agent, [row], [before], keep_replaced=False)):
             row["content"] = before  # the store kept the unobserved row: the next request must read the same
-            logger.warning("Guardrail output for tool result %s not stored; its row stays as saved", call_id)
+            logger.warning("Guardrail output for tool result %s not stored; its row stays as saved: %s",
+                           call_id, refused)
             return
         te.release_replaced_skill_views(self.effective_task_id, [row], [before])
 

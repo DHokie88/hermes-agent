@@ -274,60 +274,75 @@ def _db_flush_row(agent, msg: dict, is_current_turn_user: bool) -> dict[str, Any
     return row
 
 
-def sync_rewritten_tool_rows(agent, batch: list[dict], contents_before: list[Any]) -> int:
-    """Carry a rewrite of already-flushed tool results onto their durable rows; returns the rows
-    rewritten. Callers: the turn budget's end-of-batch spill stubs, and the guardrail output a
-    concurrent result that finished ahead gets once it joins the transcript mid-batch.
+def sync_rewritten_tool_rows(agent, batch: list[dict], contents_before: list[Any], *,
+                             keep_replaced: bool = True) -> Optional[str]:
+    """Carry a rewrite of already-flushed tool results onto their durable rows; returns None once
+    the rows read as *batch* does, else why they do not. Callers: the turn budget's end-of-batch
+    spill stubs, and the guardrail output a concurrent result that finished ahead gets once it
+    joins the transcript mid-batch.
 
     Each result was flushed as it landed, so its row holds the full body. Replay reads the
     store, so a row left stale reloads the spilled bytes next turn: the request grows by
     everything the budget removed and its cached prefix diverges at the first spilled row.
     The full body survives as the archived twin ``rewrite_pruned_rows`` keeps, beside the
-    spill file. A store without the in-place writer, or a row another writer moved, keeps
-    today's row.
+    spill file. A managed worker's store keeps no such twin, so it rewrites only for a caller
+    whose new text loses nothing (``keep_replaced=False``). A store without an in-place writer,
+    or a row another writer moved, keeps today's row.
     """
     from agent.agent_init_session import agent_interface
     session_db, session_id = getattr(agent, "_session_db", None), getattr(agent, "session_id", None)
-    store = agent_interface(agent)
-    rewrite = getattr(session_db, "rewrite_pruned_rows", None)
-    if getattr(agent, "_persist_disabled", False) or not session_id or (store is None and not callable(rewrite)):
-        return 0
+    if getattr(agent, "_persist_disabled", False) or not session_id or session_db is None:
+        return "this agent stores no transcript"
     changed = [
         (msg, before) for msg, before in zip(batch, contents_before)
         if msg.get(_DB_PERSISTED_MARKER) and msg.get("role") == "tool" and msg.get("content") != before]
     if not changed:
-        return 0
+        return None
     rows = [(_db_flush_row(agent, {**msg, "content": before}, False), _db_flush_row(agent, msg, False))
             for msg, before in changed]
     from persistence.core.errors import PruneRowUnresolved, TurnLeaseLost
     lease = dict(turn_lease_holder=getattr(agent, "_active_session_turn_lease_holder", None),
                  turn_lease_ttl_seconds=getattr(agent, "_active_session_turn_lease_ttl_seconds", 300.0) or 300.0)
+    refused = None
     try:
         with _persist_lock(agent):
-            if store is not None:
-                from agent.conversation_compression_archive import held_message
-                from persistence.conversation.messages import PrunedRowChange
-                result = store.messages.rewrite_pruned_rows(session_id, [
-                    PrunedRowChange(held_message(original), NewMessage.from_live(replacement),
-                                    NewMessage.from_live(original))
-                    for original, replacement in rows], **lease)
-                for (_original, replacement), snapshot in zip(rows, result.snapshots):
-                    if snapshot is not None:
-                        replacement[DB_ROW_SNAPSHOT] = snapshot
-                written = result.rewritten
-            else:
-                assert callable(rewrite)
-                written = rewrite(session_id, rows, **lease)
-    except (PruneRowUnresolved, TurnLeaseLost) as exc:  # another writer owns the row or turn
-        logger.info("Tool-result rewrite not persisted; the stored row keeps the full body: %s", exc)
-        return 0
+            _write_rewritten_rows(agent_interface(agent), session_db, session_id, rows, lease, keep_replaced)
+    except (PruneRowUnresolved, TurnLeaseLost) as exc:  # another writer owns the row or turn, or no writer for it
+        refused = str(exc)
+        logger.info("Tool-result rewrite not persisted; the stored row keeps the full body: %s", refused)
     except Exception as exc:  # health: allow BLE001 -- a store failure must not fail the turn; the row keeps its body
-        logger.warning("Tool-result rewrite not persisted: %s", exc)
-        return 0
-    for (msg, _before), (_original, replacement) in zip(changed, rows):
+        refused = f"{type(exc).__name__}: {exc}"
+        logger.warning("Tool-result rewrite not persisted: %s", refused)
+    for (msg, _before), (_original, replacement) in zip(changed, rows):  # an unwritten row's version is its old one
         if isinstance(replacement.get(DB_ROW_SNAPSHOT), str):
             msg[DB_ROW_SNAPSHOT] = replacement[DB_ROW_SNAPSHOT]
-    return int(written)
+    return refused
+
+
+def _write_rewritten_rows(store, session_db, session_id: str, rows: list[tuple[dict, dict]], lease: dict,
+                          keep_replaced: bool) -> None:
+    """Write each ``(original, replacement)`` through the writer this agent's store has, and stamp the replacement
+    with its row's new version. Raises when a row was not written."""
+    from persistence.core.errors import PruneRowUnresolved
+    from persistence.core.identity import SessionId
+    if store is not None:
+        from agent.conversation_compression_archive import held_message
+        from persistence.conversation.messages import PrunedRowChange
+        result = store.messages.rewrite_pruned_rows(session_id, [
+            PrunedRowChange(held_message(original), NewMessage.from_live(replacement), NewMessage.from_live(original))
+            for original, replacement in rows], **lease)
+        for (_original, replacement), snapshot in zip(rows, result.snapshots):
+            if snapshot is not None:
+                replacement[DB_ROW_SNAPSHOT] = snapshot
+    elif callable(rewrite := getattr(session_db, "rewrite_pruned_rows", None)):
+        rewrite(session_id, rows, **lease)
+    elif callable(rewrite_one := getattr(session_db, "rewrite_appended_row", None)):  # a managed worker's store
+        if keep_replaced:
+            raise PruneRowUnresolved(SessionId(session_id), "a worker's store cannot keep the replaced text beside the new one")
+        for _original, replacement in rows:
+            rewrite_one(session_id, replacement, **lease)
+    else:
+        raise PruneRowUnresolved(SessionId(session_id), f"{type(session_db).__name__} has no in-place writer")
 
 
 def _db_flush_collect(agent, messages: list[dict], conversation_history: Optional[list[dict]],

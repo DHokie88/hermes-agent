@@ -697,6 +697,26 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         apply_row_annotations(messages, result['annotations'])
         return result['count']
 
+    def rewrite_appended_row(self, session_id, row, *, turn_lease_holder=None, turn_lease_ttl_seconds=300.0):
+        """Replace the stored text of one row this worker appended, and stamp *row* with its new version.
+
+        An append that carries a row's id and stored digest is the owner's compare-and-swap rewrite of that
+        row, so an owner running older code takes it too. The old text is not kept. Raises ``PruneRowStale``
+        when another writer changed the row, which keeps that writer's text. A lost turn lease fails the
+        store, as it does for an append.
+        """
+        from agent.transcript_repair import _METADATA_ONLY
+        from persistence.core.errors import PruneRowStale, PruneRowUnresolved
+        if not isinstance(row.get('_row_id'), int) or not isinstance(row.get('_db_row_snapshot'), str):
+            raise PruneRowUnresolved(session_id, 'the message carries no id and version of its stored row')
+        sent = dict(row)
+        self.append_messages_batch(session_id, [sent], turn_lease_holder=turn_lease_holder,
+                                   turn_lease_ttl_seconds=turn_lease_ttl_seconds)
+        canonical = sent.get('_canonical_row')
+        if canonical and not canonical.get(_METADATA_ONLY):  # the owner handed back the row it kept
+            raise PruneRowStale(session_id, f"another writer changed row {row['_row_id']}")
+        row['_db_row_snapshot'] = sent['_db_row_snapshot']
+
     def try_acquire_session_turn_lease(self, session_id, holder, *, ttl_seconds=300.0, patience_s=None):
         self._session(session_id)
         return self._apply('turn.acquire', {'holder': holder, 'ttl_seconds': ttl_seconds})['value']
