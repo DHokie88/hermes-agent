@@ -212,6 +212,7 @@ class TestNativeTurnDedupe:
                             lambda *a, **kw: [{"function": {"name": "vision_analyze"}}])
         monkeypatch.setattr("tools.calls.handle_function_call", _dispatch)
         monkeypatch.setattr(vision_tools, "_should_use_native_vision_fast_path", lambda: True)
+        monkeypatch.setattr(AIAgent, "_model_supports_vision", lambda self: True)
 
         agent = AIAgent(model="test-model", api_key="test-key", base_url="http://localhost:8080/v1",
                         platform="cli", max_iterations=3, quiet_mode=True, skip_memory=True)

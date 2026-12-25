@@ -39,6 +39,7 @@ from terminal_backends.credential_files import to_agent_visible_cache_path
 from tools.debug_helpers import DebugSession
 from tools.website_policy import check_website_access
 from tools.vision_tools_history_budget import (
+    active_model_takes_images as _active_model_takes_images,
     native_turn_duplicate as _native_turn_duplicate,
     record_embed as _record_embed,
     release_embed as _release_embed,
@@ -1037,7 +1038,7 @@ async def _handle_vision_analyze(args: dict[str, Any], **kw: Any) -> str:
     task_id = kw.get("task_id")
     # No concurrency gate around the whole analysis — the CPU burst is bounded inside the
     # encode/resize step, so multi-image fan-out keeps full request concurrency.
-    if _should_use_native_vision_fast_path():
+    if _active_model_takes_images() and _should_use_native_vision_fast_path():
         logger.info("vision_analyze: native fast path")
         return await _vision_analyze_native(image_url, question, task_id=task_id, region=region)
 

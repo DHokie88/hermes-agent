@@ -15,7 +15,7 @@ import os
 import threading
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Generator, Optional
+from typing import Any, Callable, Generator, Optional
 
 from agent.image_replay import native_image_handles, shorten_attachment_notes
 from tools.registry import tool_error
@@ -143,6 +143,10 @@ def release_embed(image_url: str) -> None:
 # ``[Image attached: <url>]`` handle per image into the text part; ``conversation_loop.run_conversation``
 # scopes those handles here for the turn and the tool inherits them through contextvars.
 _native_turn_images: ContextVar[frozenset[str]] = ContextVar("vision_native_turn_images", default=frozenset())
+# The turn's agent answers for its CURRENT model: a mid-turn fallback swaps the model, while the
+# runtime main behind the native-vision gate still names the one the turn started on.
+_turn_model_takes_images: ContextVar[Optional[Callable[[], bool]]] = ContextVar(
+    "vision_turn_model_takes_images", default=None)
 
 
 def _native_turn_keys(user_message: Any) -> frozenset[str]:
@@ -160,13 +164,24 @@ def _native_turn_keys(user_message: Any) -> frozenset[str]:
 
 
 @contextlib.contextmanager
-def native_turn_images(user_message: Any) -> Generator[None, None, None]:
-    """Scope the images natively attached to ``user_message`` to the running turn."""
+def native_turn_images(
+    user_message: Any, takes_images: Optional[Callable[[], bool]] = None,
+) -> Generator[None, None, None]:
+    """Scope the images natively attached to ``user_message``, and the live model's image
+    capability, to the running turn."""
     token = _native_turn_images.set(_native_turn_keys(user_message))
+    model_token = _turn_model_takes_images.set(takes_images)
     try:
         yield
     finally:
+        _turn_model_takes_images.reset(model_token)
         _native_turn_images.reset(token)
+
+
+def active_model_takes_images() -> bool:
+    """False when the turn's current model gets image parts replaced by text. True outside a turn."""
+    check = _turn_model_takes_images.get()
+    return check is None or check()
 
 
 def native_turn_duplicate(image_url: str, region: Optional[list]) -> Optional[str]:

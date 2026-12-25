@@ -176,6 +176,10 @@ class VisionMessagePrepMixin:
         except Exception:
             return False
 
+    def _model_takes_images(self) -> bool:
+        """True if image parts reach the active model: it has vision and has not rejected images."""
+        return _provider_model_key(self) not in getattr(self, "_image_rejecting_models", ()) and self._model_supports_vision()
+
     def _provider_supports_vision_tool_messages(self) -> bool:
         """True if the active provider accepts list-type tool content (some, e.g. Xiaomi MiMo, take
         multimodal user messages but 400 on list-type tool content; profile ``supports_vision_tool_messages``)."""
