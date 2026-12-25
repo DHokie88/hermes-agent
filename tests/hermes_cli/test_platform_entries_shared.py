@@ -86,6 +86,27 @@ def test_a_changed_in_tree_entry_is_seen(merges, pending, monkeypatch):
     assert shas("b") == ["c" * 40]
 
 
+def test_an_in_tree_stand_in_is_not_kept(merges, pending, monkeypatch):
+    """A fresh copy nothing can read, and no download: the in-tree answer stands in, and the next
+    profile asks the network again."""
+    def offline(_httpx):
+        raise OSError("offline")
+
+    monkeypatch.setattr(pc, "_download_live_catalog", offline)
+    monkeypatch.setattr(pc, "_live_fetch_failed_until", 0.0)
+    home = pc.get_catalog_dir().parent / "a"
+    pending("a")
+    cache = home / "cache" / "plugin-catalog.json"
+    cache.write_text("not a document", encoding="utf-8")
+    assert [e.name for e in catalog_platforms.pending_entries(home)] == ["treechat"]
+
+    fetched = json.dumps({"entries": [_raw("other", "OTHER_TOKEN")], "removed": []}).encode()
+    monkeypatch.setattr(pc, "_download_live_catalog", lambda _httpx: fetched)
+    monkeypatch.setattr(pc, "_live_fetch_failed_until", 0.0)  # the failure window has passed
+    cache.write_text("not a document", encoding="utf-8")
+    assert [e.name for e in catalog_platforms.pending_entries(home)] == ["other"]
+
+
 def test_an_expired_copy_is_never_answered_from_the_kept_entries(merges, pending, monkeypatch):
     chat = _raw("chat", "CHAT_TOKEN")
     assert [e.name for e in pending("a", chat)] == ["chat"]
