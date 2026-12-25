@@ -1131,6 +1131,13 @@ class TestGitHubTokenCheck:
             return types.SimpleNamespace(returncode=0, stdout=b"", stderr=b"Logged in to github.com")
 
         monkeypatch.setattr(subprocess, "run", gh_2_98)
+        # The gh presence probe must not depend on the host: a minimal CI or
+        # sweep PATH without gh would answer False before the fake run above is
+        # ever reached. Pin the probe so the test drives gh's behaviour only.
+        monkeypatch.setattr(
+            "hermes_cli.doctor_tools._safe_which",
+            lambda cmd: "/usr/bin/gh" if cmd == "gh" else None,
+        )
         assert doctor_state._gh_authenticated() is True
 
 

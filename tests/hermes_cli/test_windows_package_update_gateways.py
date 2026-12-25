@@ -3,6 +3,7 @@
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -275,20 +276,67 @@ def test_cancel_leaves_a_gateway_that_went_back_to_its_own_planned_restart(tmp_p
     assert not record.exists()
 
 
+_SLEEPER: tuple | None = None
+
+
+def _sleeper(tmp_path):
+    """Pick a binary that keeps running under ANY name; probe once per session.
+
+    The fixture needs a process whose executable lies in the package folder under
+    the app's name. A copy of ``sleep`` is the obvious sleeper, but only where
+    ``sleep`` is a standalone binary: multicall builds (uutils coreutils, busybox)
+    refuse every name but their own applets, so the copy would exit at once and
+    these tests would be judged by the host's /usr/bin instead of the product's
+    rules. Probe the candidates and keep the first that survives a run under an
+    alien name.
+    """
+    global _SLEEPER
+    if _SLEEPER is not None:
+        return _SLEEPER
+
+    def _py_sleep(path, seconds):
+        return [path, "-c", f"import time; time.sleep({seconds})"]
+
+    candidates = [
+        ("sleep", shutil.which("sleep") or "/bin/sleep", lambda p, s: [p, str(s)]),
+        ("py", sys._base_executable, _py_sleep),
+        ("py", shutil.which("python3"), _py_sleep),
+        ("py", "/usr/bin/python3", _py_sleep),
+    ]
+    probe = tmp_path / "sleeper-probe"
+    for kind, src, argv in candidates:
+        if not src or not Path(src).exists():
+            continue
+        shutil.copy(src, probe)
+        try:
+            rc = subprocess.run(
+                argv(str(probe), "0.2"),
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False,
+            ).returncode
+        except (OSError, subprocess.TimeoutExpired):
+            rc = -1
+        if rc == 0:
+            _SLEEPER = (kind, src, argv)
+            return _SLEEPER
+    pytest.fail("no sleeper binary survives running under an alien name")
+    return None  # unreachable; keeps type checkers quiet
+
+
 @pytest.fixture
 def start(tmp_path, monkeypatch):
-    """Start a real process whose executable lies in this package's folder (a copy of ``sleep``)."""
+    """Start a real process whose executable lies in this package's folder."""
     folder = tmp_path / "pf" / "WindowsApps" / OLD
     folder.mkdir(parents=True)
     monkeypatch.setenv("ProgramFiles", str(tmp_path / "pf"))
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     monkeypatch.setattr("sys.executable", str(folder / "python"))
     procs = []
+    sleeper = _sleeper(tmp_path)
 
     def _start(exe: str, seconds: float) -> subprocess.Popen:
         if not (folder / exe).exists():
-            shutil.copy(shutil.which("sleep") or "/bin/sleep", folder / exe)
-        procs.append(subprocess.Popen([str(folder / exe), str(seconds)], stdin=subprocess.DEVNULL))
+            shutil.copy(sleeper[1], folder / exe)
+        procs.append(subprocess.Popen(sleeper[2](str(folder / exe), seconds), stdin=subprocess.DEVNULL))
         return procs[-1]
 
     yield _start
