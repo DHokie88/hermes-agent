@@ -770,7 +770,7 @@ def test_kanban_worker_waits_for_its_own_pass_and_goes_on(tmp_path, monkeypatch,
 
 def test_card_worker_on_cli_platform_waits_for_its_own_pass(tmp_path, monkeypatch):
     """A card worker's agent is built with platform "cli" (gateway/session_kanban.py); its env marks it."""
-    agent, res, sent, summaries = _run_refused_turn(
+    _agent, res, sent, _summaries = _run_refused_turn(
         tmp_path, monkeypatch, platform="cli", refuse_attempt=1, card_env=True,
     )
     assert not res.get("compression_deferred"), "the worker's run ended on its own background summary"
