@@ -717,9 +717,17 @@ class PreparedCompaction:
             with self._lock:
                 if self._pending is not None or self._entry is not None:
                     return None  # one summary per compaction: later messages join the tail at the splice
+            from agent.context_compressor_window import summary_view
+
             working, _pruned, start, end = compressor._plan_compaction_window(messages)
             if start >= end:
                 return None
+            originals = compressor._drop_blank_echoes(messages)
+            if compressor._pruning_suffices(
+                originals, summary_view(working, originals, start, end), start, end,
+                max(compressor.last_prompt_tokens, compressor.threshold_tokens),
+            ):
+                return None  # the compaction this pass prepares for will need no summary; asked again next batch
             worker = _worker_copy(compressor)
             # Same handoff rehydration and window rows compress() uses (mutates only the worker).
             scan = worker._scan_window_handoffs(working, start, end, working[start:end])
@@ -742,9 +750,7 @@ class PreparedCompaction:
                 token = self._pending = _PendingPass(window)
             # The pass summarizes the window's ORIGINAL rows and writes nothing: the splicing compaction
             # archives what it replaces once its summary is adopted (summarize first, archive after).
-            from agent.context_compressor_window import summary_view
-
-            source = summary_view(working, compressor._drop_blank_echoes(messages), start, end)
+            source = summary_view(working, originals, start, end)
             worker = _worker_copy(compressor)  # the gating scan mutated the first copy
             turns = worker._scan_window_handoffs(source, start, end, source[start:end]).turns_to_summarize
             from agent.memory_provider import spawn_context_thread

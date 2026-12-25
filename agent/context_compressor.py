@@ -4832,6 +4832,9 @@ Write only the summary body. Do not include any preamble or prefix."""
                 n_messages,
             )
             return canonical_messages
+        if not (force or fresh_summary or focus_topic or bypass_cooldown) and (pruned := self._prune_only_compaction(
+                canonical_messages, messages, compress_start, compress_end, display_tokens, spare_pending_images)):
+            return pruned
         prepared = self._take_prepared_summary(
             messages, compress_start, fresh=bool(fresh_summary or focus_topic or bypass_cooldown),
             provider_context=bool(memory_context.strip()),
@@ -4861,11 +4864,8 @@ Write only the summary body. Do not include any preamble or prefix."""
             )
 
         # Phase 3: Generate structured summary (or skip the LLM when the middle is too small to matter)
-        # Choke point for staleness that arose during phases 1-2: everything below writes shared state
-        # (feasibility counters, fallback diagnostics, finalize's cursor/rearm resets), and the inner
-        # _summarize_window/_generate_summary gates cover staleness arising during the LLM call itself.
-        from agent.conversation_compression import _raise_if_stale_attempt
-
+        # Choke point for staleness from phases 1-2: everything below writes shared state (feasibility counters,
+        # fallback diagnostics, finalize's resets); the inner summary gates cover staleness during the LLM call.
         _raise_if_stale_attempt(self)
         feasibility_skip = not (force or prepared) and (
             self._fallback_streak_skip(telemetry)

@@ -266,7 +266,12 @@ text, the focus topic or error messages.
 - `method` says how the summary was produced: `llm_summary`,
   `aux_fallback_main` (the summary model failed and the main model wrote it),
   `deterministic_fallback` (static anchors summary; `items_dropped` counts the
-  replaced messages), `provider` (Codex) or `none`.
+  replaced messages), `deterministic_prune` (pruning old tool results was enough:
+  no summary, no message dropped), `provider` (Codex) or `none`.
+- `middle_window_tokens` counts the rows a summary would replace, with their
+  original tool results; `protected_head_tokens` and `protected_tail_tokens`
+  count the pruned rows that stay. What pruning alone removed is `tokens_before`
+  minus the three (minus an earlier summary row, which none of them counts).
 - `messages_before` / `messages_after` and `tokens_before` / `tokens_after` /
   `tokens_reclaimed` describe the transcript that crossed the commit boundary,
   including retained `/compress here N` tail rows and boundary anchors.
@@ -627,6 +632,13 @@ The `_align_boundary_backward()` method walks past consecutive tool results
 to find the parent assistant message, keeping groups intact.
 
 ### Phase 3: Generate Structured Summary
+
+No summary is written when pruning alone settles an automatic, size-triggered compaction: the middle is
+under 10% of `threshold_tokens` and the pruned request is estimated at 85% of it or less. The middle and any
+earlier summary then stay in place, every shortened tool result is archived as usual, and no summary model is
+called or waited for (`_prune_only_compaction` in `agent/context_compressor_prellm.py`); the background
+pass described below is not started for such a window either. Manual `/compress`, provider-proven overflow
+recovery and a session whose last compaction did not clear the threshold never take this shortcut.
 
 :::warning[Summary model context length]
 The summary model must have a context window **at least as large** as the main agent model's. The entire middle section is sent to the summary model in a single `call_llm(task="compression")` call. If the summary model's context is smaller, the API returns a context-length error — `_generate_summary()` catches it, logs a warning, and returns `None`. The compressor then drops the middle turns **without a summary**, silently losing conversation context. This is the most common cause of degraded compaction quality.
