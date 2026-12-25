@@ -294,9 +294,8 @@ async def test_default_profiles_mcp_server_is_still_owned_after_the_flip(standal
             finally:
                 loop._stop_mcp_loop()
             srv_tools = list(srv._registered_tool_names)
-            from tools.mcp.handlers import _deregister_mcp_tool_all_scopes
-            for name in srv_tools:                  # the task's own _deregister_tools on shutdown
-                _deregister_mcp_tool_all_scopes(srv, name)
+            from tools.mcp.handlers import _deregister_mcp_tools_all_scopes
+            _deregister_mcp_tools_all_scopes(srv, srv_tools)  # the task's own _deregister_tools on shutdown
         assert closed == ["github"], "the reload skipped the default profile's server"
         assert (hermes_home_key(home), "github") not in _mcp_store.servers
         assert registry.get_entry("mcp__github__t", scope=hermes_home_key(home)) is None

@@ -277,9 +277,8 @@ class MCPServerTask:
 
     def _deregister_owned(self, tool_names: Iterable[str]) -> None:
         from tools.registry import registry  # health: allow PLC0415 -- avoid registry<->mcp import cycle
-        for tool_name in tool_names:
-            if registry.get_toolset_for_tool(tool_name) == f"mcp-{self.name}":
-                _registration._deregister_mcp_tool_all_scopes(self, tool_name)
+        _registration._deregister_mcp_tools_all_scopes(
+            self, [name for name in tool_names if registry.get_toolset_for_tool(name) == f"mcp-{self.name}"])
 
     async def _refresh_tools(self):
         if getattr(self, "_editor_frozen_manifest", None) is not None:
@@ -1011,8 +1010,7 @@ class MCPServerTask:
         self._ready.clear()
 
     def _deregister_tools(self) -> None:
-        for tool_name in list(getattr(self, "_registered_tool_names", [])):
-            _registration._deregister_mcp_tool_all_scopes(self, tool_name)
+        _registration._deregister_mcp_tools_all_scopes(self, getattr(self, "_registered_tool_names", []))
         self._registered_tool_names = []
 
 

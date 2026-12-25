@@ -1075,19 +1075,26 @@ def _server_key_for_task(server) -> object:
     return _server_key(server.name)
 
 
-def _deregister_mcp_tool_all_scopes(server, tool_name: str) -> None:
-    """Deregister one server tool from every profile overlay that owns it. *server* is the
-    live task or a connection key."""
-    from tools.registry import registry
+def _deregister_mcp_tools_all_scopes(server, tool_names: Iterable[str]) -> None:
+    """Deregister a server's tools from every profile overlay that owns them. *server* is the
+    live task or a connection key.
 
+    The alias is restored once, after the last tool: that walks the server's whole tool list, and done
+    per tool it held the shared MCP loop for seconds on a server with 3,000 tools, so no server closed."""
+    from tools.registry import registry  # health: allow PLC0415 -- avoid registry<->mcp import cycle
+
+    tool_names = list(tool_names)
+    if not tool_names:
+        return
     key = server if isinstance(server, (str, tuple)) else _server_key_for_task(server)
     with _store.lock:
         scopes = set(_store.tool_scopes.get(key, ()))
         if not scopes:
             scopes = {_models._server_registry_scope(key)}
-    for scope in scopes:
-        registry.deregister(tool_name, scope=scope)
-    _forget_mcp_tool_server(tool_name)
+    for tool_name in tool_names:
+        for scope in scopes:
+            registry.deregister(tool_name, scope=scope)
+        _forget_mcp_tool_server(tool_name)
     _restore_server_toolset_alias(key)
 
 

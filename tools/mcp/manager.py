@@ -325,8 +325,7 @@ def _ensure_lazy_server_connected(server_name: str) -> bool:
         live_names = set(getattr(server, "_registered_tool_names", []) or [])
     phantom_names = [n for n in cached_names if n not in live_names]
     if phantom_names:
-        for tool_name in phantom_names:
-            _registration._deregister_mcp_tool_all_scopes(key, tool_name)
+        _registration._deregister_mcp_tools_all_scopes(key, phantom_names)
         logger.info("MCP server '%s': deregistered %d phantom cached tool(s) not served live (stale schema-cache "
                     "fingerprint %s): %s", server_name, len(phantom_names), stale_fingerprint, ", ".join(phantom_names))
     return server is not None and server.session is not None
@@ -818,8 +817,7 @@ def _forget_lazy_server(key) -> None:
         _store.lazy_configs.pop(key, None)
         _store.lazy_fingerprints.pop(key, None)
         cached_names = _store.lazy_tool_names.pop(key, None) or []
-    for tool_name in cached_names:
-        _registration._deregister_mcp_tool_all_scopes(key, tool_name)
+    _registration._deregister_mcp_tools_all_scopes(key, cached_names)
 
 
 def is_mcp_tool_parallel_safe(tool_name: str) -> bool:

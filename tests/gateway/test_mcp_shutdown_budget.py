@@ -24,7 +24,7 @@ from gateway import run_mcp_shutdown
 from gateway.run import _profile_runtime_scope
 from hermes_constants import get_hermes_home
 from tests.tools.mcp.fixtures import reset_mcp_state
-from tools.mcp.models import get_runtime_store
+from tools.mcp.models import current_registry_scope, get_runtime_store
 from tools.mcp.runtime import _ensure_mcp_loop, owned_mcp_server_names, shutdown_mcp_servers
 
 REPO = Path(__file__).resolve().parents[2]
@@ -310,6 +310,38 @@ async def test_five_real_servers_one_stubborn_stop_inside_the_budget(tmp_path, m
     assert left == []
     named = [r.getMessage() for r in caplog.records if "did not close within" in r.getMessage()]
     assert len(named) == 1 and named[0].startswith(f"MCP server(s) stuck of profile '{home_name}'")
+
+
+@pytest.mark.asyncio
+async def test_a_server_with_thousands_of_tools_does_not_hold_up_the_others(tmp_path, monkeypatch, caplog):
+    """The live stop named all five servers, remote and local alike: one of them had 3,083 tools, and
+    each deregistration walked that whole list again on the shared MCP loop, so none could close."""
+    from tools.mcp.connection import MCPServerTask
+    from tools.registry import registry
+
+    ((profile, home),) = _profile_homes(tmp_path, 1)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "launch"))
+    config, store = SimpleNamespace(multiplex_profiles=True, _runtime_profile_homes=[(profile, home)]), get_runtime_store()
+    with reset_mcp_state():
+        with _profile_runtime_scope(home, hydrate_secrets=False):
+            scope = current_registry_scope()
+        _ensure_mcp_loop()
+        for name, count in {"big": 5000, "small": 3}.items():
+            server = MCPServerTask(name)
+            server._registered_tool_names = [f"mcp__{name}__t{i:04d}" for i in range(count)]
+            for tool in server._registered_tool_names:
+                registry.register(tool, f"mcp-{name}", {"name": tool}, lambda args, **kw: "{}", scope=scope)
+            registry.register_toolset_alias(name, f"mcp-{name}")
+            with store.lock:
+                store.servers[(scope, name)] = server
+                store.scope_keys[(scope, name)] = scope
+                store.tool_scopes[(scope, name)] = {scope}
+        done = await run_mcp_shutdown.shutdown_mcp_servers_nonblocking(timeout=5.0, config=config)
+        left = [name for name in registry._scoped_tools.get(scope, {}) if name.startswith("mcp__")]
+        aliases = registry.get_registered_toolset_aliases()
+    assert "did not close within" not in caplog.text
+    assert done and left == []
+    assert not {"big", "small"} & set(aliases)
 
 
 def _child_that_ignores_sigterm() -> subprocess.Popen:
