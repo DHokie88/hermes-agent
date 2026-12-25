@@ -85,6 +85,52 @@ def test_show_defaults_to_env_task_id(worker_env):
     assert "runs" in d
 
 
+def test_show_holds_each_text_once_and_counts_folded_heartbeats(monkeypatch, worker_env):
+    """Body, comments, attempts and parent results are each in the answer exactly once; a run of
+    heartbeats is one counted entry, and entries past the cap are announced."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli.kanban_db_dispatch import heartbeat_worker
+    from tools import kanban_tools as kt
+
+    with kbc.connect() as conn:
+        parent = kb.create_task(conn, title="p", assignee="other")
+        kb.claim_task(conn, parent)
+        assert kb.complete_task(conn, parent, summary="PARENT-RESULT", metadata={"k": "m" * 6000 + "END"})
+        tid = kb.create_task(conn, title="c", body="CARD-BODY", assignee="test-worker", parents=[parent])
+        kb.claim_task(conn, tid)
+        assert kb.block_task(conn, tid, reason="FIRST-ATTEMPT")
+        kb.unblock_task(conn, tid)
+        kb.claim_task(conn, tid)
+        kb.add_comment(conn, tid, "ace", "COMMENT-TEXT")
+        for _ in range(3):
+            assert heartbeat_worker(conn, tid)
+        assert heartbeat_worker(conn, tid, note="halfway")
+
+    monkeypatch.delenv("HERMES_KANBAN_TASK")  # a chat may read any card
+    out = kt._handle_show({"task_id": tid})
+    d = json.loads(out)
+    for text in ("CARD-BODY", "COMMENT-TEXT", "PARENT-RESULT"):
+        assert out.count(text) == 1, text
+    assert [r["summary"] for r in d["runs"]].count("FIRST-ATTEMPT") == 1
+    assert "FIRST-ATTEMPT" not in d["worker_context"]
+    beats = [e for e in d["events"] if e["kind"] == "heartbeat"]
+    assert [e.get("count", 1) for e in beats] == [3, 1]
+    assert "events_omitted" not in d
+
+    with kbc.connect() as conn:
+        for n in range(60):
+            kb.add_comment(conn, tid, "ace", f"more {n}")
+    d = json.loads(kt._handle_show({"task_id": tid}))
+    assert len(d["events"]) == 50 and "hermes kanban show" in d["events_omitted"]
+    assert len(d["comments"]) == 61
+
+    with kbc.connect() as conn:
+        kb.add_comment(conn, tid, "ace", "z" * 120_000)
+    d = json.loads(kt._handle_show({"task_id": tid}))
+    assert "mEND" in d["worker_context"]  # an oversized answer does not cut the parent's result
+
+
 def test_show_bare_call_outside_worker_returns_orientation_not_error(monkeypatch, worker_env):
     """#91431: chat profiles with the kanban toolset call kanban_show bare to orient
     themselves; with no dispatcher task in scope there is nothing to show, so the

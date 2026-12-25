@@ -19,9 +19,9 @@ from agent.delegation_context import owned_kanban_task
 from agent.live_route import live_route
 from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
+from hermes_cli.kanban_db_context import _ctx_stamp
 from hermes_cli.kanban_read_scope import route_reads_board
 from tools.registry import no_cache_check_fn, registry, tool_error
-from tools.results import DEFAULT_RESULT_SIZE_CHARS
 from hermes_cli.config import cfg_get, load_config
 from hermes_cli.kanban_db_project_link import same_dir_workspace
 from tools.kanban_tools_schemas import (
@@ -718,9 +718,30 @@ def _worker_read_scope(kb, conn, tid: str) -> str:
     return "none"
 
 
+def _dated(obj: Any, names: tuple[str, ...], ts: int) -> dict[str, Any]:
+    """``_fields`` plus a readable date and age: a bare epoch reads as current fact."""
+    return {**_fields(obj, names), "at": _ctx_stamp(ts, int(time.time()))}
+
+
+def _folded_events(events: list) -> list[dict[str, Any]]:
+    """Consecutive heartbeats of one run with the same payload become one entry with ``count`` and
+    ``last_at``; ``created_at`` stays the first one's."""
+    out: list[dict[str, Any]] = []
+    for event in events:
+        entry = _fields(event, _EVENT_FIELDS)
+        prev = out[-1] if out else {}
+        if entry["kind"] == "heartbeat" and all(
+                prev.get(k) == entry[k] for k in ("kind", "payload", "run_id")):
+            prev["count"] = prev.get("count", 1) + 1
+            prev["last_at"] = entry["created_at"]
+        else:
+            out.append(entry)
+    return out
+
+
 @_kanban_handler("kanban_show")
 def _handle_show(args: dict, **kw) -> str:
-    """Full task state: row, parents, children, comments, runs, last 50 events."""
+    """Full task state: row, parents, children, comments, runs, last 50 events (heartbeats folded)."""
     tid = _default_task_id(args.get("task_id"))
     scope = "all"
     if tid:
@@ -755,18 +776,18 @@ def _handle_show(args: dict, **kw) -> str:
             "unsatisfied_parents": [
                 {"id": pid, "status": status} for pid, status in kb.unsatisfied_parents(conn, tid)],
             "children": kb.child_ids(conn, tid),
-            "comments": [_fields(c, _COMMENT_FIELDS) for c in kb.list_comments(conn, tid)],
-            # Capped; full log via CLI.
-            "events": [_fields(e, _EVENT_FIELDS) for e in kb.list_events(conn, tid)[-50:]],
-            "runs": [_fields(r, _RUN_FIELDS) for r in kb.list_runs(conn, tid)],
-            # Same string build_worker_context hands the dispatcher at spawn time.
-            "worker_context": kb.build_worker_context(conn, tid, other_cards=scope == "all")}
-        result = json.dumps(shown)
-        if len(result) > DEFAULT_RESULT_SIZE_CHARS:
-            # Every long field is in here twice; the context's copy is the one to shorten.
-            result = json.dumps({**shown, "worker_context": kb.build_worker_context(
-                conn, tid, compact=True, other_cards=scope == "all")})
-        return result
+            "comments": [_dated(c, _COMMENT_FIELDS, c.created_at) for c in kb.list_comments(conn, tid)],
+            "runs": [_dated(r, _RUN_FIELDS, r.started_at) for r in kb.list_runs(conn, tid)]}
+        events = _folded_events(kb.list_events(conn, tid))
+        shown["events"] = events[-50:]
+        if len(events) > 50:
+            shown["events_omitted"] = (
+                f"{len(events) - 50} earlier event entries not shown; "
+                f"`hermes kanban show {tid} --json` lists every event")
+        # Only what the fields above do not hold: parent results, attachments, the assignee's recent work.
+        shown["worker_context"] = kb.build_worker_context(
+            conn, tid, other_cards=scope == "all", beside_fields=True)
+        return json.dumps(shown)
 
 
 @_kanban_handler("kanban_list")

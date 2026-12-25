@@ -87,7 +87,7 @@ def _ctx_tail(items: list, cap: int, noun: str) -> tuple[list, Optional[str]]:
     )
 
 
-def _ctx_header(lines: list[str], task: Task, capped: bool) -> None:
+def _ctx_header(lines: list[str], task: Task, capped: bool, with_body: bool) -> None:
     lines.append(f"# Kanban task {task.id}: {task.title}")
     lines.append("")
     lines.append(f"Assignee: {task.assignee or '(unassigned)'}")
@@ -106,7 +106,7 @@ def _ctx_header(lines: list[str], task: Task, capped: bool) -> None:
     if task.branch_name:
         lines.append(f"Branch:   {task.branch_name}")
     lines.append("")
-    if task.body and task.body.strip():
+    if with_body and task.body and task.body.strip():
         lines.append("## Body")
         lines.append(_ctx_cap(task.body, task.id, capped, _CTX_MAX_BODY_BYTES))
         lines.append("")
@@ -244,21 +244,31 @@ def _ctx_comments(lines: list[str], comments: list[Comment], task_id: str, now: 
 
 def render_worker_context(
     conn: sqlite3.Connection, task: Task, *, compact: bool = False, other_cards: bool = True,
+    beside_fields: bool = False,
 ) -> str:
-    """The whole context, or over the tool-result limit (or *compact*) the same sections with their fields capped."""
+    """The whole context, or over the tool-result limit (or *compact*) the same sections with their fields capped.
+
+    *beside_fields* is for ``kanban_show``, whose answer already holds the body, comments and runs
+    uncut: those sections are left out, so each text is in the answer once."""
     from tools.results import DEFAULT_RESULT_SIZE_CHARS
     # One clock reading so every relative age in this rendering agrees.
     now = int(time.time())
 
     def render(capped: bool) -> str:
         lines: list[str] = []
-        _ctx_header(lines, task, capped)
+        _ctx_header(lines, task, capped, with_body=not beside_fields)
+        if beside_fields:
+            lines.append("The body, comment thread and prior attempts are not repeated here: read them in "
+                         "this answer's task.body, comments and runs.")
+            lines.append("")
         _ctx_attachments(lines, _kb.list_attachments(conn, task.id))
-        _ctx_prior_attempts(lines, conn, task.id, now, capped)
+        if not beside_fields:
+            _ctx_prior_attempts(lines, conn, task.id, now, capped)
         _ctx_parent_results(lines, conn, task.id, now, capped)
         if other_cards:
             _ctx_role_history(lines, conn, task, now)
-        _ctx_comments(lines, _kb.list_comments(conn, task.id), task.id, now, capped)
+        if not beside_fields:
+            _ctx_comments(lines, _kb.list_comments(conn, task.id), task.id, now, capped)
         return "\n".join(lines).rstrip() + "\n"
 
     whole = "" if compact else render(capped=False)

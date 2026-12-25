@@ -3905,7 +3905,7 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
 
 # --- Worker context builder (what a spawned worker sees) ---
 
-def build_worker_context(conn: sqlite3.Connection, task_id: str, *, compact: bool = False, other_cards: bool = True) -> str:
+def build_worker_context(conn: sqlite3.Connection, task_id: str, *, compact: bool = False, other_cards: bool = True, beside_fields: bool = False) -> str:
     """Everything a worker should read about its task: header, body,
     attachments, prior attempts, done-parent handoffs, the assignee's recent
     work, comments. Lists are tail-capped. Fields are whole unless the result is
@@ -3915,7 +3915,7 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str, *, compact: boo
     if not task:
         raise ValueError(f"unknown task {task_id}")
     from hermes_cli.kanban_db_context import render_worker_context
-    return render_worker_context(conn, task, compact=compact, other_cards=other_cards)
+    return render_worker_context(conn, task, compact=compact, other_cards=other_cards, beside_fields=beside_fields)
 
 
 # --- Timestamp coercion ---

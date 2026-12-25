@@ -163,5 +163,6 @@ def test_worker_context_is_whole_until_the_total_is_too_large(kanban_home):
     assert "ACCEPTANCE" in whole and "cLAST" in whole and "truncated" not in whole
     from tools.kanban_tools import _handle_show
     shown = jsonlib.loads(_handle_show({"task_id": tid}))
-    assert shown["task"]["body"].endswith("ACCEPTANCE") and "truncated" in shown["worker_context"]
+    assert shown["task"]["body"].endswith("ACCEPTANCE")
+    assert [c["body"][-4:] for c in shown["comments"]] == ["LAST"] * 6
     assert len(capped) < 100_000 and f'kanban_show(task_id="{tid}") has the full text' in capped
