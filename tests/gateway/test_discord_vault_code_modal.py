@@ -78,6 +78,12 @@ def _interaction(user_id):
                            channel_id=1, guild=None, message=None)
 
 
+def _click_enter_code(view, interaction):
+    """The button's click: a Button with the real discord.py, the bare method with conftest's test double."""
+    button = view.enter_code
+    return button.callback(interaction) if hasattr(button, "callback") else button(interaction, None)
+
+
 def _run(loop, coro):
     return asyncio.run_coroutine_threadsafe(coro, loop).result(5)
 
@@ -143,9 +149,9 @@ def test_author_enters_the_code_through_the_modal_and_it_is_never_posted_or_logg
     assert "login.example.com" in channel.send.call_args.kwargs["content"]
 
     click = _interaction(AUTHOR)
-    _run(loop, view.enter_code(click, None))
+    _run(loop, _click_enter_code(view, click))
     modal = click.response.send_modal.call_args.args[0]
-    modal.code.value = f" {CODE} "
+    modal.code = SimpleNamespace(value=f" {CODE} ")  # the real TextInput.value is read-only
     submit = _interaction(AUTHOR)
     _run(loop, modal.on_submit(submit))
     worker.join(10)
@@ -166,7 +172,7 @@ def test_another_allowlisted_user_cannot_open_or_submit_the_modal(loop):
     view = _sent_view(channel)
 
     stranger = _interaction(OTHER)
-    _run(loop, view.enter_code(stranger, None))
+    _run(loop, _click_enter_code(view, stranger))
     stranger.response.send_modal.assert_not_awaited()
     assert stranger.response.send_message.call_args.kwargs["ephemeral"] is True
     forged = _interaction(OTHER)

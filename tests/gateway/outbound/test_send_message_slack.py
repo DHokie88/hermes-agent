@@ -119,7 +119,10 @@ def test_slack_dm_resolution_error_never_echoes_the_proxy_password(monkeypatch):
     import asyncio
 
     from gateway.outbound.senders import _resolve_slack_user_target
+    from gateway.platforms import base
 
+    # With aiohttp-socks installed its connector rejects the URL first; this test is about aiohttp's own error.
+    monkeypatch.setattr(base, "_aiohttp_socks_connector", lambda _proxy_url: None)
     for key in ("HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy", "ALL_PROXY", "all_proxy",
                 "NO_PROXY", "no_proxy", "SLACK_PROXY"):
         monkeypatch.delenv(key, raising=False)
