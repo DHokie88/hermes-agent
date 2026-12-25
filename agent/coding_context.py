@@ -517,9 +517,12 @@ def _workspace_roots(cwd: Optional[str | Path]) -> tuple[Optional[Path], Optiona
     at ``$HOME`` does not own a project below it: that project's own root wins, as outside a repo."""
     resolved = _resolve_cwd(cwd)
     git_root = _git_root(resolved)
-    if git_root is None or git_root == _home():
+    if git_root is None:
+        return None, _marker_root(resolved)
+    if git_root == _home():
         project = _marker_root(resolved)
-        return (None, project) if project else (git_root, git_root)
+        if project and git_root in project.parents:  # only below home: a marker above it is not this work
+            return None, project
     return git_root, git_root
 
 

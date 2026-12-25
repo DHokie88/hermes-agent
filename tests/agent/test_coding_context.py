@@ -201,6 +201,10 @@ class TestHomeDotfilesGuard:
         block = cc.build_coding_workspace_block(proj)
         assert f"- Root: {proj}\n" in block and "Branch:" not in block
         assert f"- Root: {home}\n" in cc.build_coding_workspace_block(home)  # working on the dotfiles
+        (tmp_path / "Makefile").write_text("test:\n\ttrue\n")  # a marker above home claims nothing below it
+        plain = home / "notes"
+        plain.mkdir()
+        assert [cc.project_facts_for(d)["root"] for d in (home, plain)] == [str(home)] * 2
 
 
 
