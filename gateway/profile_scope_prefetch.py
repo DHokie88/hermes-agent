@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from agent.prepared_scopes import prepared_for, remember_prepared, scope_generation
+from hermes_cli.write_generation import unwritten_since
 from hermes_cli.config_backend import ConfigBackendUnavailable
 from hermes_constants import hermes_home_key
 
@@ -59,14 +60,15 @@ async def prepare_profile_scope(profile_home: Path, *, fresh: bool = False) -> t
     """``(secrets, terminal policy, scope generation)`` for *profile_home*, read in a worker thread
     (#144883) unless the enclosing body already prepared it (and *fresh* is False).
 
-    The generation counts every profile's writes, so a busy gateway can move it during each attempt.
+    Writes to this home, and writes shared by all homes, can move the generation during each attempt.
     That is no failure of this read: the last one is returned under the generation it began with (as
     ``session_ingress._execution_scope`` does), so its record is already retired and re-entries read the
-    files. Raising here would lose the user's message. Only *fresh*, which publishes a snapshot, raises."""
+    files. Raising here would lose the user's message. It raises only for *fresh*, which publishes a
+    snapshot, or when a failed refresh of this home invalidated the last attempt."""
     from gateway.run import _load_profile_secret_scope, _profile_runtime_scope
     from gateway.run_profile_scope import prepare_profile_runtime_scope
     for _attempt in range(2):
-        generation = scope_generation()
+        generation = scope_generation(profile_home)
         prepared = None if fresh else prepared_for(profile_home)
         if prepared is not None:
             return (*prepared, generation)
@@ -80,7 +82,7 @@ async def prepare_profile_scope(profile_home: Path, *, fresh: bool = False) -> t
                 invalidated = True  # a refresh of this home failed meanwhile: only a new read counts
                 continue
             invalidated = False
-            if scope_generation() == generation:
+            if unwritten_since(generation):
                 _LAST_PREPARED[key] = prepared
                 return (*prepared, generation)
     if fresh or invalidated:
@@ -272,7 +274,7 @@ async def prefetched_profile_scopes(profile_homes: Iterable[Any], *, launch: boo
                 _clear_last_prepared(home)
                 logger.debug("Off-loop scope preparation for %s failed; the body binds it inline", home, exc_info=True)
                 if fresh:  # nor may the record this re-read replaces answer for it instead
-                    stack.enter_context(remember_prepared(home, None, scope_generation()))
+                    stack.enter_context(remember_prepared(home, None, scope_generation(home)))
                 continue
             stack.enter_context(remember_prepared(home, (secrets, terminal), generation))
         launch_scope: Optional[tuple] = None

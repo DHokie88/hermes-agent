@@ -2159,10 +2159,11 @@ def _parse_env_value(raw_value: str) -> str:
     return _parse(raw_value)
 
 
-def invalidate_env_cache() -> None:
+def invalidate_env_cache(env_path: Optional[Path] = None) -> None:
     """Drop the ``.env`` memo so the next ``load_env()`` sees a write even on coarse-mtime filesystems
-    (save_env_value / remove_env_value / sanitize_env_file call this)."""
-    invalidate_env_file_cache()
+    (save_env_value / remove_env_value / sanitize_env_file call this). *env_path* is the file written;
+    none when the write also reached the process environment, which every profile reads."""
+    invalidate_env_file_cache(env_path)
 
 
 def _sanitize_env_lines(lines: list) -> list:
@@ -2192,7 +2193,7 @@ def sanitize_env_file() -> int:
         fixes = abs(len(sanitized) - len(original_lines)) or sum(
             1 for a, b in zip(original_lines, sanitized) if a != b)
         _write_env_lines(env_path, sanitized, preserve_mode=False)
-    invalidate_env_cache()
+    invalidate_env_cache(env_path)
     return fixes
 
 
@@ -2292,8 +2293,8 @@ def _env_line_defines_key(line: str, key: str, *, is_windows: Optional[bool] = N
     ) == _env_var_policy_name(key, is_windows=is_windows)
 
 
-def _publish_env_value(key: str, value: Optional[str]) -> None:
-    """Publish a just-persisted ``.env`` change to the live process (and hand the key to ``.env``).
+def _publish_env_value(key: str, value: Optional[str]) -> bool:
+    """Publish a just-persisted ``.env`` change to the live process (and hand the key to ``.env``); True if ``os.environ``.
     Under a multiplexed gateway a routed profile's write must not land in the SHARED
     ``os.environ`` where every profile sees it; the installed scope mapping is updated instead so
     same-turn reads see the change. All other callers keep the legacy ``os.environ`` publish.
@@ -2318,6 +2319,7 @@ def _publish_env_value(key: str, value: Optional[str]) -> None:
             target.pop(key, None)
         else:
             target[key] = value
+    return any(target is os.environ for target in targets)
 
 
 def env_write_refusal(key: str, action: str) -> Optional[str]:
@@ -2378,8 +2380,7 @@ def save_env_value(key: str, value: str, env_path: Optional[Path] = None):
             lines.append(f"{key}={serialized_value}\n")
 
         _write_env_lines(env_path, lines, preserve_mode=env_path.exists())
-    _publish_env_value(key, value)
-    invalidate_env_cache()
+    invalidate_env_cache(None if _publish_env_value(key, value) else env_path)
 
 
 def custom_endpoint_key_env(identity: str) -> str:
@@ -2410,9 +2411,8 @@ def remove_env_value(key: str, *, only_if_stored: bool = False) -> bool:
             new_lines = [line for line in lines if not _env_line_defines_key(line, key)]
             if found := len(new_lines) < len(lines):
                 _write_env_lines(env_path, new_lines, preserve_mode=True)
-    if found or not only_if_stored:
-        _publish_env_value(key, None)
-    invalidate_env_cache()
+    published = (found or not only_if_stored) and _publish_env_value(key, None)
+    invalidate_env_cache(None if published else env_path)
     return found
 
 

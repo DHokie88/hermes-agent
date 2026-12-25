@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Protocol, Union, runtime_checkable
 
 from hermes_cli import config_backend_selection
+from hermes_cli.write_generation import note_write
 
 CONFIG_FILENAME = "config.yaml"
 BACKEND_ENV = "HERMES_CONFIG_BACKEND"
@@ -621,26 +622,13 @@ def config_exists(config_path: PathLike) -> bool:
     return backend.exists(home)
 
 
-# Bumped by every write through this module: state prepared from a config before a write is stale
-# after it (``agent.prepared_scopes``). Bumped even when the write raises: it may have half-landed.
-_WRITE_GENERATION = 0
-_WRITE_GENERATION_LOCK = threading.Lock()
-
-
-def config_write_generation() -> int:
-    """How many config writes this process has made through this module."""
-    return _WRITE_GENERATION
-
-
 def _write(config_path: PathLike, changes: Changes) -> None:
-    global _WRITE_GENERATION
     refuse_ignored_write()
     backend, home = _route(config_path)
     try:
         backend.write_changes(home, changes)
-    finally:
-        with _WRITE_GENERATION_LOCK:
-            _WRITE_GENERATION += 1
+    finally:  # even when the write raises: it may have half-landed. A backend without files names no home
+        note_write(config_path if backend.supports_file_tooling() else None)
 
 
 def write_config_document(config_path: PathLike, document: dict, *, extra_content_on_create: Optional[str] = None) -> None:
@@ -650,7 +638,6 @@ def write_config_document(config_path: PathLike, document: dict, *, extra_conten
 
 def create_config_if_absent(config_path: PathLike, document: dict) -> bool:
     """Create a local *config_path* with *document* only if absent; return whether created."""
-    global _WRITE_GENERATION
     refuse_ignored_write()
     backend, _home = _route(config_path)
     if not backend.supports_file_tooling():
@@ -664,8 +651,7 @@ def create_config_if_absent(config_path: PathLike, document: dict) -> bool:
     created = atomic_roundtrip_yaml_create_exclusive(target, document)
     if created:
         drop_other_access(target)
-        with _WRITE_GENERATION_LOCK:
-            _WRITE_GENERATION += 1
+        note_write(config_path)
     return created
 
 

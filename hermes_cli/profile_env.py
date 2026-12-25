@@ -16,6 +16,7 @@ from typing import Optional
 import hermes_constants
 from hermes_cli import dotenv_parser as _dotenv_parser
 from hermes_cli import profiles_run_elsewhere
+from hermes_cli.write_generation import note_write
 
 
 # Genuinely-global env vars: process/deployment settings, NOT profile secrets.
@@ -102,8 +103,6 @@ def is_process_home(hermes_home: Path) -> bool:
 _ENV_FILE_CACHE: OrderedDict[str, tuple[bytes, dict[str, str]]] = OrderedDict()
 _ENV_FILE_CACHE_LOCK = threading.Lock()
 _ENV_FILE_CACHE_MAX = 64  # one entry per profile home in practice
-# Bumped by every invalidation: a scope prepared before a Hermes ``.env`` write is stale after it.
-_ENV_FILE_GENERATION = 0
 
 
 def global_env_snapshot(home: Optional[Path] = None) -> dict[str, str]:
@@ -114,20 +113,15 @@ def global_env_snapshot(home: Optional[Path] = None) -> dict[str, str]:
     return snap
 
 
-def env_file_generation() -> int:
-    """How many times a ``.env`` writer invalidated the memo (``invalidate_env_file_cache``)."""
-    return _ENV_FILE_GENERATION
-
-
 def invalidate_env_file_cache(env_path: Optional[Path] = None) -> None:
-    """Drop one path from the ``load_env_file()`` memo, or all of them."""
-    global _ENV_FILE_GENERATION
+    """Drop one path from the ``load_env_file()`` memo, or all of them, and retire the prepared scopes
+    built from it (``hermes_cli.write_generation``)."""
     with _ENV_FILE_CACHE_LOCK:
-        _ENV_FILE_GENERATION += 1
         if env_path is None:
             _ENV_FILE_CACHE.clear()
         else:
             _ENV_FILE_CACHE.pop(str(env_path), None)
+    note_write(env_path)
 
 
 def _parse_env_text(text: str) -> dict[str, str]:

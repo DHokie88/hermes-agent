@@ -72,6 +72,25 @@ def mux(tmp_path, monkeypatch):
     secret_scope.set_multiplex_active(prev)
 
 
+@pytest.mark.asyncio
+async def test_a_removed_sender_is_refused_at_the_next_check_inside_a_prepared_body(mux):
+    """A neighbour's write leaves the body's prepared scope live; the owner's removal retires it."""
+    from agent.prepared_scopes import prepared_for
+    from gateway.run import _async_profile_runtime_scope, _profile_runtime_scope
+    from hermes_cli.config import remove_env_value, save_env_value
+
+    team_b = mux.home / "profiles" / "team_b"
+    source = mux.team_b.build_source(chat_id="72719239", chat_type="dm", user_id="72719239")
+    async with _async_profile_runtime_scope(team_b):
+        with _profile_runtime_scope(mux.home / "profiles" / "ops"):
+            save_env_value("PROBE_WRITTEN", "1")
+        assert prepared_for(team_b) is not None
+        assert mux.runner._is_user_authorized_for_source(source) is True
+        with _profile_runtime_scope(team_b):
+            remove_env_value("TELEGRAM_ALLOWED_USERS")
+        assert mux.runner._is_user_authorized_for_source(source) is False
+
+
 def test_shared_bot_route_does_not_hijack_dedicated_secondary_bot(mux):
     """A chat_id route for the shared bot must not re-home the same user's DM with team_b's own bot;
     the same DM to the shared bot still routes to ``ops`` (#104933)."""

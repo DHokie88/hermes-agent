@@ -15,8 +15,9 @@ made it, so tasks the body spawns (drains, watchers) read afresh; it holds that 
 task entering its own scope drops the records it inherited, so a chain of follow-ups each spawned
 from its predecessor keeps no finished turn (or its secrets) alive. Off the loop nothing changes:
 worker threads keep reading the files, which is where that I/O belongs. A Hermes ``.env`` write
-(``invalidate_env_file_cache``) or config write (``hermes_cli.config_backend``) retires every record
-made before it (:func:`scope_generation`).
+(``invalidate_env_file_cache``) or config write (``hermes_cli.config_backend``) retires the records
+made before it from that file, or all of them when the file is not one profile's own
+(``hermes_cli.write_generation``).
 
 *kind* separates the two constructions of a home's scope: ``"profile"`` (a routed profile,
 ``_profile_runtime_scope``) and ``"launch"`` (the process's own profile with its frozen launch
@@ -31,12 +32,10 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Iterator, Literal, Optional
 
-from hermes_cli.profile_env import env_file_generation
-from hermes_cli.config_backend import config_write_generation
+from hermes_cli.write_generation import Generation, unwritten_since, write_generation
 from hermes_constants import hermes_home_key
 
 ScopeKind = Literal["profile", "launch"]
-Generation = tuple[int, int]
 
 # ((kind, home key), scope_generation() when preparing began, weakref to the owning task or None
 # (recorded outside a task: matches nothing), (secrets, terminal policy) or None (read the files)).
@@ -44,10 +43,10 @@ _PREPARED: ContextVar[tuple[tuple[tuple[str, str], Generation, Optional[weakref.
     "prepared_profile_scopes", default=())
 
 
-def scope_generation() -> Generation:
-    """What a prepared scope was built from: the ``.env`` and config write generations. Read it
-    BEFORE preparing, so a write racing the preparation retires the record."""
-    return env_file_generation(), config_write_generation()
+def scope_generation(home: Path | str) -> Generation:
+    """What a prepared scope of *home* was built from: the write generation of its ``.env`` and
+    ``config.yaml``. Read it BEFORE preparing, so a write racing the preparation retires the record."""
+    return write_generation(home)
 
 
 def _current_task() -> Optional[asyncio.Task]:
@@ -69,10 +68,10 @@ def prepared_for(home: Path | str, kind: ScopeKind = "profile") -> Optional[tupl
     task = _current_task()
     if task is None:
         return None
-    key, generation = (kind, hermes_home_key(home)), scope_generation()
+    key = (kind, hermes_home_key(home))
     for entry_key, entry_generation, owner, prepared in reversed(entries):
         if entry_key == key and owner is not None and owner() is task:
-            return prepared if entry_generation == generation else None
+            return prepared if unwritten_since(entry_generation) else None
     return None
 
 

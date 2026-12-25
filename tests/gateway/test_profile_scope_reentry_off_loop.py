@@ -6,6 +6,7 @@ profile's ``.env`` and ``config.yaml`` there; on an antivirus-scanned Windows di
 the loop until the liveness watchdog exited the gateway with 75 (#153063).
 """
 import asyncio
+import contextvars
 import gc
 import sys
 import threading
@@ -15,6 +16,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from hermes_cli.config import remove_env_value, save_env_value
+from hermes_cli.config_backend import write_config_key
 from hermes_cli.profile_env import invalidate_env_file_cache
 from agent.prepared_scopes import prepared_for
 from agent.secret_scope import get_secret
@@ -208,19 +211,19 @@ async def test_fresh_prefetch_observes_external_env_edit_off_loop(profile_home):
 
 
 @pytest.mark.asyncio
-async def test_a_turn_survives_other_profiles_writing_during_every_preparation(profile_home, monkeypatch):
-    """The write generation is process-wide: a neighbour's ``.env`` write during each attempt must not
-    fail this profile's turn (its message was lost), and must not leave a record older than the write."""
+async def test_a_turn_survives_shared_writes_during_every_preparation(profile_home, monkeypatch):
+    """A shared write during each attempt must not fail this profile's turn (its message was lost), and
+    must not leave a record older than the write."""
     from gateway import profile_scope_prefetch, run_profile_scope
     real, reads = run_profile_scope.prepare_profile_runtime_scope, []
 
-    def busy_neighbour(*args, **kwargs):
+    def busy_writer(*args, **kwargs):
         prepared = real(*args, **kwargs)
         reads.append(1)
-        invalidate_env_file_cache(profile_home.parent / "neighbour" / ".env")
+        invalidate_env_file_cache()
         return prepared
 
-    monkeypatch.setattr(run_profile_scope, "prepare_profile_runtime_scope", busy_neighbour)
+    monkeypatch.setattr(run_profile_scope, "prepare_profile_runtime_scope", busy_writer)
     async with _async_profile_runtime_scope(profile_home):
         assert _reenter(profile_home) == "coder-secret"
         assert prepared_for(profile_home) is None  # retired: re-entries read the files
@@ -245,3 +248,82 @@ async def test_a_turn_reads_again_after_a_failed_refresh_of_its_home(profile_hom
     async with _async_profile_runtime_scope(profile_home):
         assert _reenter(profile_home) == "coder-secret"
     assert len(reads) == 2
+
+
+@pytest.fixture
+def served(tmp_path, monkeypatch):
+    """A Hermes root with two named profiles, ``coder`` and ``neighbour``."""
+    root = tmp_path / "hh"
+    homes = SimpleNamespace(root=root, coder=root / "profiles" / "coder", neighbour=root / "profiles" / "neighbour")
+    for home in (homes.root, homes.coder, homes.neighbour):
+        home.mkdir(parents=True, exist_ok=True)
+        (home / ".env").write_text("PROBE_TOKEN=old\n", encoding="utf-8")
+        (home / "config.yaml").write_text("terminal:\n  backend: local\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    return homes
+
+
+def _save(home: Path, **where) -> None:
+    """A Hermes ``.env`` write made by a turn of *home*."""
+    with _profile_runtime_scope(home):
+        save_env_value("PROBE_WRITTEN", "1", **where)
+
+
+def _set(home: Path) -> None:
+    write_config_key(home / "config.yaml", "display.skin", "mono")
+
+
+@pytest.mark.asyncio
+async def test_a_neighbours_write_leaves_the_prepared_scope_live(served):
+    async with _async_profile_runtime_scope(served.coder):
+        _save(served.neighbour)
+        with _profile_runtime_scope(served.neighbour):
+            remove_env_value("PROBE_WRITTEN")
+        _set(served.neighbour)
+        assert prepared_for(served.coder) is not None
+
+
+_RETIRING = {
+    "own .env": lambda h, mp: _save(h.coder),
+    "own config.yaml": lambda h, mp: _set(h.coder),
+    "root .env": lambda h, mp: _save(h.neighbour, env_path=h.root / ".env"),
+    "root config.yaml": lambda h, mp: _set(h.root),
+    "unnamed writer": lambda h, mp: invalidate_env_file_cache(),
+    # An unscoped writer (no profile bound) publishes to the process environment every home reads.
+    "published to os.environ": lambda h, mp: contextvars.Context().run(
+        save_env_value, "PROBE_WRITTEN", "1", env_path=h.neighbour / ".env"),
+    "the launch profile's file": lambda h, mp: (mp.setenv("HERMES_HOME", str(h.neighbour)), _set(h.neighbour)),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write", _RETIRING.values(), ids=_RETIRING.keys())
+async def test_a_write_to_its_own_or_a_shared_file_retires_the_prepared_scope(served, monkeypatch, write):
+    monkeypatch.setenv("PROBE_WRITTEN", "0")  # restored afterwards: one case publishes to os.environ
+    async with _async_profile_runtime_scope(served.coder):
+        assert prepared_for(served.coder) is not None
+        write(served, monkeypatch)
+        assert prepared_for(served.coder) is None
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.asyncio
+async def test_a_neighbour_reached_through_a_link_retires_the_prepared_scope(served):
+    """``coder`` reads the neighbour's ``.env`` through a symlink, so a neighbour's write is its own."""
+    (served.coder / ".env").unlink()
+    (served.coder / ".env").symlink_to(served.neighbour / ".env")
+    async with _async_profile_runtime_scope(served.coder):
+        assert prepared_for(served.coder) is not None
+        _save(served.neighbour)
+        assert prepared_for(served.coder) is None
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.asyncio
+async def test_a_write_under_another_spelling_of_the_home_retires_the_prepared_scope(served, tmp_path):
+    alias = tmp_path / "alias"
+    alias.symlink_to(served.coder)
+    async with _async_profile_runtime_scope(alias):
+        assert prepared_for(alias) is not None
+        _set(served.coder)
+        assert prepared_for(alias) is None

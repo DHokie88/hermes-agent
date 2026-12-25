@@ -594,8 +594,8 @@ async def _execution_scope(authority, home):
             owner = Path(str(authority.profile_id))
             scope_home = owner if owner.is_absolute() and owner.is_dir() else None
         if scope_home is None:
-            return None, None, (0, 0)
-        generation = scope_generation()
+            return None, None, None
+        generation = scope_generation(scope_home)
         return scope_home, prepare_profile_runtime_scope(scope_home, _load_profile_secret_scope,
                                                          _profile_runtime_scope), generation
 

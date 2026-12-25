@@ -425,7 +425,7 @@ async def prepare_launch_profile_scope() -> Optional[tuple]:
         return None
     from hermes_constants import get_process_hermes_home
     home = Path(get_process_hermes_home())
-    generation = scope_generation()
+    generation = scope_generation(home)
     prepared = prepared_for(home, "launch")
     if prepared is None:
         prepared = await asyncio.to_thread(_prepare_launch_profile_runtime_scope, home)
