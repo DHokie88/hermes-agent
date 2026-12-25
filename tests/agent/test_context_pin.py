@@ -19,6 +19,56 @@ def test_pin_disagreement_warns_once_and_keeps_pin(monkeypatch, caplog):
     assert len(warnings) == 1
 
 
+def test_family_catch_all_is_not_an_advertisement(monkeypatch, caplog):
+    # 2026-12-25 field report: a local server answers 1,048,576 for "qwen4", but the
+    # "qwen" family catch-all in DEFAULT_CONTEXT_LENGTHS guesses 131,072 and the warning
+    # told the user to remove the correct 1M pin. A catch-all is our own guess for the
+    # family, not something the provider advertises: no warning may fire from it.
+    from agent import model_metadata
+    monkeypatch.setattr(
+        model_metadata, "get_cached_context_length",
+        lambda model, base_url, **kw: None)
+    monkeypatch.setattr(model_metadata, "_load_model_metadata_disk_cache", dict)
+    monkeypatch.setattr(context_pin, "_warned_pins", set())
+    with caplog.at_level(logging.WARNING, logger="agent.context_pin"):
+        assert context_pin.warn_once_on_pin_disagreement(
+            "qwen4", "http://127.0.0.1:8002/v1", 1_048_576) is False
+    assert not [r for r in caplog.records
+                if r.name == "agent.context_pin" and r.levelno >= logging.WARNING]
+
+
+def test_endpoint_learned_window_still_warns(monkeypatch, caplog):
+    # The value learned on THIS endpoint is a real source: if it disagrees with the pin,
+    # the warning stays even when the model name only hits the family catch-all.
+    from agent import model_metadata
+    monkeypatch.setattr(
+        model_metadata, "get_cached_context_length",
+        lambda model, base_url, **kw: 131_072)
+    monkeypatch.setattr(model_metadata, "_load_model_metadata_disk_cache", dict)
+    monkeypatch.setattr(context_pin, "_warned_pins", set())
+    with caplog.at_level(logging.WARNING, logger="agent.context_pin"):
+        assert context_pin.warn_once_on_pin_disagreement(
+            "qwen4", "http://127.0.0.1:8002/v1", 1_048_576) is True
+    assert len([r for r in caplog.records
+                if r.name == "agent.context_pin" and r.levelno >= logging.WARNING]) == 1
+
+
+def test_exact_catalog_name_still_warns(monkeypatch, caplog):
+    # "qwen3.6-plus" is an exact catalog name (1,048,576). A pin that disagrees with a
+    # real catalog entry is still warned about — only family catch-alls go quiet.
+    from agent import model_metadata
+    monkeypatch.setattr(
+        model_metadata, "get_cached_context_length",
+        lambda model, base_url, **kw: None)
+    monkeypatch.setattr(model_metadata, "_load_model_metadata_disk_cache", dict)
+    monkeypatch.setattr(context_pin, "_warned_pins", set())
+    with caplog.at_level(logging.WARNING, logger="agent.context_pin"):
+        assert context_pin.warn_once_on_pin_disagreement(
+            "qwen3.6-plus", "", 200_000) is True
+    assert len([r for r in caplog.records
+                if r.name == "agent.context_pin" and r.levelno >= logging.WARNING]) == 1
+
+
 def test_pinned_label_only_when_shown_value_is_the_pin():
     assert is_context_pinned(999_000, 999_000) is True
     assert context_pin_suffix(999_000, 999_000) == " (pinned)"

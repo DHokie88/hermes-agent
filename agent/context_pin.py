@@ -82,12 +82,16 @@ def agent_context_suffix(agent) -> str:
 
 def advertised_context_length(model: str, base_url: str = "") -> Optional[int]:
     """Provider-advertised window from LOCAL sources only (persistent cache learned on this
-    endpoint, models.dev disk cache, hardcoded catalog). Never a network probe: users pin
-    precisely when the endpoint cannot report its window, so the check must not add startup
-    latency or a failing request."""
+    endpoint, models.dev disk cache, hardcoded catalog under its EXACT name). Never a network
+    probe: users pin precisely when the endpoint cannot report its window, so the check must
+    not add startup latency or a failing request. A catalog hit that is only a family
+    catch-all (``qwen`` for ``qwen4``) is our own guess for the family, not a window any
+    provider states for this model, so it is not reported: telling a user "the provider
+    advertises 131,072" from a catch-all sent them to shrink a correct 1M pin to an eighth
+    (2026-12-25 field report)."""
     from agent.model_metadata import (
         DEFAULT_CONTEXT_LENGTHS, _load_model_metadata_disk_cache, _longest_key_match,
-        _strip_provider_prefix, get_cached_context_length,
+        _normalize_model_version, _strip_provider_prefix, get_cached_context_length,
     )
     model = _strip_provider_prefix(str(model or ""))
     if not model:
@@ -101,7 +105,16 @@ def advertised_context_length(model: str, base_url: str = "") -> Optional[int]:
     if isinstance(ctx, int) and ctx > 0:
         return ctx
     hit = _longest_key_match(DEFAULT_CONTEXT_LENGTHS, model.lower())
-    return hit[1] if hit else None
+    if not hit:
+        return None
+    key, value = hit
+    # Only an exact catalog name advertises a window for THIS model. The table is matched by
+    # substring, so a hit whose key is shorter than the model (a family catch-all such as
+    # "qwen" for "qwen4", or "claude" for any Claude name) is the table's fallback guess.
+    # Version-normalized comparison keeps exact names with dot/dash spelling equal.
+    if _normalize_model_version(key) != _normalize_model_version(model.lower()):
+        return None
+    return value
 
 
 def warn_once_on_pin_disagreement(model: str, base_url: str, config_context_length) -> bool:
