@@ -18,6 +18,7 @@ import re
 import sys
 import threading
 import types
+import weakref
 from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
@@ -176,6 +177,15 @@ def _evict_modules(module_name: str) -> None:
 # a multiplexing gateway loads the same plugins once per served profile and compiled them each time.
 _CODE_BY_PATH: dict[str, tuple[bytes, types.CodeType]] = {}
 
+# Source digest -> one of the codes in _CODE_BY_PATH, gone with the last path that holds it.
+_CODE_BY_DIGEST: weakref.WeakValueDictionary[bytes, types.CodeType] = weakref.WeakValueDictionary()
+
+
+def _with_filename(code: types.CodeType, path: str) -> types.CodeType:
+    """*code* and every code object nested in it, reporting *path* in tracebacks and ``inspect``."""
+    constants = tuple(_with_filename(c, path) if isinstance(c, types.CodeType) else c for c in code.co_consts)
+    return code.replace(co_filename=path, co_consts=constants)
+
 
 class _PackageSource(importlib.machinery.SourceFileLoader):
     """A completed SDK import belongs to one source tree and profile namespace."""
@@ -189,8 +199,16 @@ class _PackageSource(importlib.machinery.SourceFileLoader):
         digest = hashlib.sha256(data).digest()
         cached = _CODE_BY_PATH.get(path)
         if cached is None or cached[0] != digest:
-            cached = _CODE_BY_PATH[path] = (digest, self.source_to_code(data, path))
+            cached = _CODE_BY_PATH[path] = (digest, self._code_for(data, digest, path))
         return cached[1]
+
+    def _code_for(self, data: bytes, digest: bytes, path: str) -> types.CodeType:
+        """Compile *data*, or relabel the code of an equal file elsewhere: profiles hold copies of one plugin."""
+        kept = _CODE_BY_DIGEST.get(digest)
+        if kept is not None:
+            return _with_filename(kept, path)
+        code = _CODE_BY_DIGEST[digest] = self.source_to_code(data, path)
+        return code
 
 
 class _PackageFinder(importlib.machinery.FileFinder):
