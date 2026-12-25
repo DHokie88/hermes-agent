@@ -1437,14 +1437,16 @@ class AuthorityConnection:
         """A one-shot run's only client dropped without a Stop (SIGKILL, crash): it never reattaches,
         so stop the running turn as its Ctrl+C would. Interactive sessions keep running detached."""
         try:
-            # The profile's own teardown is already stopping this run: run_runtime marks the
-            # authority retiring, stops the profile's oneshots, marks it retired, then closes the
-            # store handle. A client_gone that lands after that point reads the receipt below
-            # through the closed handle and logs "persistence handle used after close" as a stop
-            # failure -- but the teardown has already settled this profile's runs, so there is
-            # nothing left to stop. Return before touching the store instead of reporting a
-            # failure that is not one.
-            if getattr(self.authority, 'retiring', False) or getattr(self.authority, 'retired', False):
+            # A teardown that COMPLETED has already settled this run: run_runtime joins every
+            # turn, marks the authority retired, and closes the store handle in the same step,
+            # so a client_gone after that point reads the receipt below through a closed handle
+            # and logs "persistence handle used after close" as a stop failure that is not one.
+            # Guard on 'retired' only -- 'retiring' alone also means RETAINED ownership (a
+            # worker outlived Stop, so the profile keeps its reservation and OPEN store:
+            # unserve_profile_runtime's False / ProfileOwnershipRetained), where the handle is
+            # readable and this interrupt is the last backstop for an orphaned run. Skipping
+            # there would drop a real stop to dodge a traceback an open handle cannot produce.
+            if getattr(self.authority, 'retired', False):
                 return
             live = self.authority.sessions.get(ref.session_id)
             source = getattr(live, 'source', None)
