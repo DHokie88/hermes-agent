@@ -151,6 +151,7 @@ def _rotated_agent(compressor, base_url):
     ("/gw/anthropic", {"OLD"}),     # a compressor on another endpoint keeps its own key
 ])
 def test_latched_summary_after_pool_rotation_sends_the_live_key(wire, compressor_path, expected):
+    pytest.importorskip("anthropic")  # both the agent and the compressor build the real SDK client
     compressor = _latched_compressor(wire.root + compressor_path)
     agent = _rotated_agent(compressor, wire.root + "/anthropic")
 

@@ -149,6 +149,7 @@ def test_mid_voice_turn_reports_the_sessions_own_route(tmp_path, monkeypatch, se
     voice turn's explicit effort (and voice model) must never become the chat's own setting."""
     from agent.voice_turn_route import begin_voice_turn_route, end_voice_turn_route
     from agent.chat_completion_helpers import build_api_kwargs
+    from tui_gateway import server
     from tui_gateway.server import _runtime_model_config, _session_info
 
     with FakeLLMServer([]) as main, FakeLLMServer([]) as voice:
@@ -162,6 +163,8 @@ def test_mid_voice_turn_reports_the_sessions_own_route(tmp_path, monkeypatch, se
             extra = ""  # exercise a truly unconfigured voice slot
         home = write_hermes_home(tmp_path / ".hermes", main.base_url, extra_config=extra)
         monkeypatch.setenv("HERMES_HOME", str(home))
+        # The server binds its launch home at import, which an earlier file may have done.
+        monkeypatch.setattr(server, "_hermes_home", home)
         agent = _agent(home, main.base_url)
         agent.reasoning_config = {"enabled": True, "effort": "high"}
         agent._voice_turn_pending = True

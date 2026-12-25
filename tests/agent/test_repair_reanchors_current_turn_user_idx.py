@@ -9,7 +9,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
-from hypothesis import given, settings, strategies as st
+
+try:
+    from hypothesis import given, settings, strategies as st
+except ModuleNotFoundError as missing:  # only the generated-turns test needs it: that one skips, the rest run
+    from types import SimpleNamespace
+
+    _skip = pytest.mark.skip(reason=f"needs hypothesis (dev dependency group): {missing}")
+    st = SimpleNamespace(data=lambda: None, DataObject=object)
+    given, settings = (lambda **_: _skip), (lambda **_: lambda test: test)
 
 
 def _agent(tmp_path, monkeypatch):

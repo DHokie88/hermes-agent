@@ -168,6 +168,9 @@ _HERMES_BEHAVIORAL_VARS = frozenset({
     "HERMES_SESSION_KEY",
     "HERMES_GATEWAY_SESSION",
     "HERMES_CRON_SESSION",
+    # systemd stamps this on everything below a unit, so a run started by an agent of a gateway
+    # service looks like the unit itself: a kanban spawn then demands a systemd scope and a run id.
+    "INVOCATION_ID",
     "_HERMES_GATEWAY",
     "HERMES_PLATFORM",
     "HERMES_MODEL",

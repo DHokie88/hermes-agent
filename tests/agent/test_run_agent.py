@@ -20,7 +20,6 @@ from run_agent import AIAgent
 from agent.error_classifier import FailoverReason
 from agent.memory_manager import MemoryManager
 from agent.prompt_builder import DEFAULT_AGENT_IDENTITY
-from tui_gateway import server as tui_server
 
 
 # ---------------------------------------------------------------------------
@@ -574,6 +573,10 @@ class TestHydrateTodoStore:
     )
     def test_todo_list_name_hydrates(self, agent, name, arguments):
         """Regression for #124960: the current name and its tool_call-bridged form pair like legacy ``todo``."""
+        # Not at module top: the server binds its launch home at import, and collection runs before
+        # the per-test home exists. Many test files import this one.
+        from tui_gateway import server as tui_server
+
         todos = [{"id": "t", "content": "Task", "status": "pending"}]
         history = [
             self._assistant_todo_call(name=name, arguments=arguments),
