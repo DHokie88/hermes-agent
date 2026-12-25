@@ -2,6 +2,8 @@
 window, and a ``(pinned)`` label wherever the window is rendered (#66168)."""
 import logging
 
+import pytest
+
 from agent import context_pin
 from agent.context_pin import context_pin_suffix, is_context_pinned, warn_once_on_pin_disagreement
 
@@ -67,6 +69,20 @@ def test_exact_catalog_name_still_warns(monkeypatch, caplog):
             "qwen3.6-plus", "", 200_000) is True
     assert len([r for r in caplog.records
                 if r.name == "agent.context_pin" and r.levelno >= logging.WARNING]) == 1
+
+
+@pytest.mark.parametrize("model, expected", [
+    ("qwen/qwen3.6-plus", 1_048_576),  # bare catalog name behind an org prefix
+    ("anthropic/claude-opus-4-6", 1_000_000),  # and in the other version spelling
+    ("deepseek-ai/DeepSeek-V3.2", 65_536),  # mixed-case org/name row
+    ("deepseek-v3.2", None),  # that row is one host's limit, not the bare model's
+    ("zai-org/GLM-5", 202_752),  # the org/name row wins over the bare "glm-5" row
+    ("qwen/qwen4", None),
+])
+def test_catalog_name_counts_only_when_exact(monkeypatch, model, expected):
+    from agent import model_metadata
+    monkeypatch.setattr(model_metadata, "_load_model_metadata_disk_cache", dict)
+    assert context_pin.advertised_context_length(model) == expected
 
 
 def test_pinned_label_only_when_shown_value_is_the_pin():

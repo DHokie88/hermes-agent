@@ -90,8 +90,8 @@ def advertised_context_length(model: str, base_url: str = "") -> Optional[int]:
     advertises 131,072" from a catch-all sent them to shrink a correct 1M pin to an eighth
     (2026-12-25 field report)."""
     from agent.model_metadata import (
-        DEFAULT_CONTEXT_LENGTHS, _load_model_metadata_disk_cache, _longest_key_match,
-        _normalize_model_version, _strip_provider_prefix, get_cached_context_length,
+        DEFAULT_CONTEXT_LENGTHS, _load_model_metadata_disk_cache, _normalize_model_version,
+        _strip_provider_prefix, get_cached_context_length,
     )
     model = _strip_provider_prefix(str(model or ""))
     if not model:
@@ -104,17 +104,13 @@ def advertised_context_length(model: str, base_url: str = "") -> Optional[int]:
     ctx = entry.get("context_length") if isinstance(entry, dict) else None
     if isinstance(ctx, int) and ctx > 0:
         return ctx
-    hit = _longest_key_match(DEFAULT_CONTEXT_LENGTHS, model.lower())
-    if not hit:
-        return None
-    key, value = hit
-    # Only an exact catalog name advertises a window for THIS model. The table is matched by
-    # substring, so a hit whose key is shorter than the model (a family catch-all such as
-    # "qwen" for "qwen4", or "claude" for any Claude name) is the table's fallback guess.
-    # Version-normalized comparison keeps exact names with dot/dash spelling equal.
-    if _normalize_model_version(key) != _normalize_model_version(model.lower()):
-        return None
-    return value
+    # Only an exact catalog name states a window for THIS model; the resolver's substring match also
+    # hits family catch-alls. Version-normalized, so dot/dash spellings are equal. A full ``org/name``
+    # key is tried first; a bare key also matches behind an org prefix (``qwen/qwen3.6-plus``), but an
+    # ``org/name`` key never matches a bare model: those rows are one host's own limits.
+    catalog = {_normalize_model_version(key.lower()): value for key, value in DEFAULT_CONTEXT_LENGTHS.items()}
+    name = _normalize_model_version(model.lower())
+    return catalog.get(name) or catalog.get(name.rsplit("/", 1)[-1])
 
 
 def warn_once_on_pin_disagreement(model: str, base_url: str, config_context_length) -> bool:
