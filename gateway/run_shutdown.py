@@ -28,7 +28,7 @@ from gateway.restart import (
 )
 from gateway.run_common import _UNSET
 from gateway.run_runtime import interrupt_side_agents, managed_turn_count, stop_managed_turns
-from gateway.session_runtime_workers import uncounted_runtime_work_units, wedged_managed_turn_count
+from gateway.session_runtime_workers import awaited_managed_turn_count, awaited_work_units, wedged_managed_turn_count
 from gateway.run_shutdown_home_notice import (
     HOME_NOTICE_MUTED,
     GatewayHomeShutdownNoticeMixin,
@@ -746,14 +746,15 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
 
     # Drain / interrupt
     def _drain_work_counts(self) -> tuple:
-        """``(agents, cron, api, deferred, delegations)`` the drain waits on; a managed-worker turn is a chat turn."""
+        """``(agents, cron, api, deferred, delegations)`` the drain waits on; a managed-worker turn is a chat turn,
+        unless this restart hands its worker on (``restart_survivors``)."""
         cron = self._active_cron_job_count()
         with suppress(Exception):  # restart: per profile; a scoped worker of any age outlives it
             from cron.scheduler import get_running_job_details
             if getattr(self, "_restart_requested", False):  # a fire being claimed has no worker yet
                 cron = sum(not run["restart_safe"] for run in get_running_job_details()) + self._cron_fire_admissions()
         return (
-            self._running_agent_count() + managed_turn_count(self), cron,
+            self._running_agent_count() + awaited_managed_turn_count(self), cron,
             self._active_api_run_count(), self._active_deferred_agent_worker_count(),
             _active_async_delegation_count(),
         )
@@ -1406,16 +1407,15 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
     def _awaitable_work_count(self) -> int:
         """Active work minus the units the restart wait must not hold for.
 
-        Two disjoint exclusions: wedged turns (idle past ``agent.gateway_timeout`` / past the cron
-        in-flight allowance — restart is their remedy, #115469) and cron runs executing in a
-        restart-safe external worker (``_restart_safe_cron_count``), which outlives this process
-        either way. Cron runs are counted per profile-scoped run by the scheduler, not by
-        subtracting from the bare-ID active count: two profiles can run the same job ID, and one
-        excluded run must not hide the other.
+        Disjoint exclusions: wedged turns (idle past ``agent.gateway_timeout`` / past the cron
+        in-flight allowance — restart is their remedy, #115469), cron runs in a restart-safe
+        external worker (``_restart_safe_cron_count``) and managed workers the restart hands on
+        (``restart_survivors``). Cron runs are counted per profile-scoped run by the scheduler, not
+        by subtracting from the bare-ID active count: two profiles can run the same job ID.
         """
         non_cron = (
             self._running_agent_count()
-            + managed_turn_count(self)
+            + awaited_managed_turn_count(self)
             + self._active_api_run_count()
             + self._active_deferred_agent_worker_count()
         )
@@ -1459,7 +1459,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                               "pid": job["worker_pid"] or os.getpid(), "external": bool(job["worker_pid"]),
                               "wedged": job["job_id"] in wedged,
                               "restart_safe": bool(job.get("restart_safe"))})
-        units.extend(uncounted_runtime_work_units(self))
+        units.extend(awaited_work_units(self))
         for kind, count in (("api", self._active_api_run_count()), ("deferred", self._active_deferred_agent_worker_count())):
             units.extend({"kind": kind, "pid": os.getpid()} for _ in range(count))
         with suppress(Exception):

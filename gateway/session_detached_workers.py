@@ -536,7 +536,7 @@ async def reattach(authority, ref, row, record, worker_class):
     except (OSError, ValueError, EOFError) as exc:
         raise AuthorityRefusal('managed_worker_lost') from exc
     worker = worker_class(AdoptedProcess(sock, record))
-    worker.worker, worker.detachable = (record['pid'], record['birth']), True
+    worker.worker, worker.detachable, worker.mid_turn = (record['pid'], record['birth']), True, True
     workers = getattr(authority, '_managed_workers', None)
     if workers is None:
         workers = authority._managed_workers = {}

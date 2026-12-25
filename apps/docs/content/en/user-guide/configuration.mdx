@@ -1452,11 +1452,16 @@ gateway:
 - **Which sessions.** Each new worker reads the option from its session's frozen launch policy:
   editing `config.yaml` does not change sessions that already exist, and a running worker keeps
   the mode it started with.
-- **On restart.** A graceful restart waits for the gateway to go idle. These turns count as
-  active work, and `agent.restart_after_turn_timeout` only triggers a warning.
-  `agent.restart_drain_timeout` applies once shutdown starts, not to the idle wait. If the
-  gateway stops with a successor and a turn is still running after the drain, it hands the
-  turn over. A user Stop still stops the turn, as does removing, deleting or parking the
+- **On restart.** A graceful restart waits for the gateway to go idle, but not for a turn whose
+  worker it can hand over now: the worker is running the turn in its own systemd scope (see
+  **systemd** below), has not yet sent its result, and has no Stop and no open approval or
+  question. The restart does not wait for such a turn, neither before shutdown nor during
+  `agent.restart_drain_timeout`, and hands it over. Every other managed-worker turn (one still
+  starting, finishing, waiting for your answer, or without a scope) counts as active work, and
+  `agent.restart_after_turn_timeout` only triggers a warning. The pause that `hermes update`
+  requests also waits for all of them, because the update replaces the code a running worker
+  loads. If the gateway stops with a successor and a turn is still running after the drain, it
+  hands the turn over. A user Stop still stops the turn, as does removing, deleting or parking the
   profile on a running gateway, since no gateway follows to reattach it. The
   worker buffers its output and waits on a private unix socket that only your user can connect
   to: in the profile's `worker-outboxes/` directory, or, when that path is too long for a unix

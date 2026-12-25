@@ -243,6 +243,8 @@ class ManagedWorker:
         # Bootstrapped with ``detach_v1``: a stopping owner hands it over instead of stopping it.
         self.detachable = False
         self.handed_off = False
+        # From ``ready`` to ``result``: only then may a restart leave it running (``restart_survivors``).
+        self.mid_turn = False
 
     def _write_controls(self):
         try:
@@ -1107,6 +1109,7 @@ async def _pump(authority, ref, row, worker, process, scope):
             raise AuthorityRefusal('managed_worker_failed', detail=_safe_loss_detail(frame.get('detail')))
         kind = frame.get('type')
         if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:
+            worker.mid_turn = True
             continue
         if kind == 'delta' and set(frame) == {'type', 'text'} and isinstance(frame['text'], str):
             authority.publish_execution(ref.session_id, row['generation'], 'message.delta', {'text': frame['text']})
@@ -1120,6 +1123,7 @@ async def _pump(authority, ref, row, worker, process, scope):
                 accepted, usage = accept_result(frame['result'])
             except ValueError as exc:
                 raise AuthorityRefusal('invalid_worker_result') from exc
+            worker.mid_turn = False  # this owner settles the result before a restart
             live = authority.sessions[ref.session_id]
             # What the child skipped joins this chat's report, which /approvals reads here.
             skipped_report = accepted.pop('preapproved_skipped', None)

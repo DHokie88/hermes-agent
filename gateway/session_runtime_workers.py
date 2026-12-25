@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import nullcontext, suppress
 import logging
+from pathlib import Path
 
 from gateway.session_authorities import all_authorities
 
@@ -76,14 +77,54 @@ def managed_worker_units(authority, *, profile: str | None = None):
     return out
 
 
+def restart_survivors(runner):
+    """The live managed workers a pending graceful restart does not wait for: ``stop()`` hands them
+    to the next gateway, which re-adopts them (``gateway.detached_workers``). Empty when no restart
+    is pending, when it is forced, and for an update pause (the updater replaces the code those
+    workers import from). A worker qualifies only while it is mid-turn (bootstrapped and adopted,
+    result not yet sent), has no Stop and no open approval/clarify, and runs in its own systemd
+    scope, so the service's cgroup kill cannot reach it."""
+    force = getattr(runner, '_restart_force_event', None)
+    if (not getattr(runner, '_restart_requested', False) or getattr(runner, '_restart_holds_workers', False)
+            or (force is not None and force.is_set())):
+        return []
+    return [worker for authority in all_authorities(runner)
+            for sid, worker in list(getattr(authority, '_managed_workers', {}).items())
+            if getattr(worker, 'detachable', False) and worker.mid_turn and not worker.closed.is_set()
+            and not worker.stop.is_set() and not _open_prompts(authority, sid)
+            and _in_worker_scope(worker.worker[0])]
+
+
+def _in_worker_scope(pid):
+    """Read now, not remembered from the launch: a re-adopted worker carries no launch mode."""
+    try:
+        return '/hermes-worker-mw-' in Path(f'/proc/{pid}/cgroup').read_text(encoding='utf-8')
+    except OSError:
+        return False
+
+
+def awaited_managed_turn_count(runner):
+    """``uncounted_runtime_work`` minus ``restart_survivors``: what a restart wait and drain hold for."""
+    return uncounted_runtime_work(runner) - len(restart_survivors(runner))
+
+
+def awaited_work_units(runner):
+    """``uncounted_runtime_work_units`` without the workers a pending restart does not wait for."""
+    survivors = {worker.worker[0] for worker in restart_survivors(runner)}
+    return [unit for unit in uncounted_runtime_work_units(runner)
+            if unit['kind'] != 'managed' or unit['pid'] not in survivors]
+
+
 def wedged_managed_turn_count(runner, timeout):
     """Live managed workers that sent no frame for ``timeout`` seconds and hold no open approval or
     clarify prompt (a human may answer it any time): the restart wait must not hold for them."""
     import time
     now = time.monotonic()
+    survivors = restart_survivors(runner)  # already left out of the awaited count
     return sum(1 for authority in all_authorities(runner)
                for sid, worker in list(getattr(authority, '_managed_workers', {}).items())
-               if not worker.closed.is_set() and now - getattr(worker, 'last_frame_at', now) >= timeout
+               if worker not in survivors and not worker.closed.is_set()
+               and now - getattr(worker, 'last_frame_at', now) >= timeout
                and not _open_prompts(authority, sid))
 
 

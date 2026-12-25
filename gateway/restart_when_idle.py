@@ -9,7 +9,8 @@ whole wait, then lost them.
 
 Now the restart is "restart when idle": nothing is refused while work is in flight, the restart
 happens at the first moment no work is (background delegations, notify-watched background
-processes and queued completion notices count, since each delivers a new turn later), and the cap
+processes and queued completion notices count, since each delivers a new turn later; a managed
+worker the stop hands to the next gateway does not, ``restart_survivors``), and the cap
 only means "warn and name what is still running". Only an explicit force (``pause-for-update`` with
 ``{"force": true}``) stops live work; SIGTERM keeps its immediate-stop meaning.
 """
@@ -213,7 +214,8 @@ async def await_idle(runner) -> bool:
 
     ``agent.restart_after_turn_timeout`` is a warning interval: each time it elapses with work
     still live, a WARNING names every unit and the wait continues. Wedged chat turns (no activity
-    past ``agent.gateway_timeout``) and restart-safe external cron runs never hold it.
+    past ``agent.gateway_timeout``), restart-safe external cron runs and managed workers the stop
+    hands on (``restart_survivors``) never hold it.
     """
     force = getattr(runner, "_restart_force_event", None)
     if force is None:
@@ -286,6 +288,7 @@ def request_restart(runner, *, detached: bool, via_service: bool) -> bool:
             runner._restart_task_started = runner._restart_requested = False
             # Drop the failed restart's plan too: a later plain stop would otherwise exit 75 and be relaunched.
             runner._restart_detached = runner._restart_via_service = False
+            runner._restart_holds_workers = False
             chat_restart = getattr(runner, "_restart_command_source", None) is not None
             runner._restart_command_source = None  # a /restart's requester: the next restart is not theirs
             runner._restart_force_event = None
@@ -368,8 +371,11 @@ def request_service_restart(runner) -> bool:
     already waiting (a ``/restart`` that captured a detached helper) is adopted: its plan becomes
     the pause's, so the waiting gateway does not launch that helper mid-update and the updater
     hears ``pausing`` instead of stopping a gateway that is still doing work. False only once the
-    stop has begun (``_run_restart`` closes admission in the tick it reads the plan)."""
+    stop has begun (``_run_restart`` closes admission in the tick it reads the plan).
+
+    An update pause also waits for detached workers: the updater replaces the code they import."""
     if request_restart(runner, detached=False, via_service=True):
+        runner._restart_holds_workers = True
         runner.__dict__.pop("_adopted_restart_plan", None)
         return True
     if getattr(runner, "_stop_task", None) is not None or getattr(runner, "_draining", False):
@@ -380,6 +386,7 @@ def request_service_restart(runner) -> bool:
         (bool(getattr(runner, "_restart_detached", False)), bool(getattr(runner, "_restart_via_service", False))),
     )
     runner._restart_detached, runner._restart_via_service = False, True
+    runner._restart_holds_workers = True
     return True
 
 
@@ -414,6 +421,7 @@ def cancel_update_pause(runner) -> dict[str, bool]:
     if getattr(runner, "_stop_task", None) is not None or getattr(runner, "_draining", False):
         return {"cancelled": False, "plan_restored": False}
     prior_plan = runner.__dict__.pop("_adopted_restart_plan", None)
+    runner._restart_holds_workers = False
     if prior_plan is not None:
         runner._restart_detached, runner._restart_via_service = prior_plan
         logger.info("Restored prior pending restart plan after update-pause cancel")
