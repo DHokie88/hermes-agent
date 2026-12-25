@@ -25,10 +25,16 @@ def _fallback_chain(authority, policy):
     """The chain ``_build_fresh_agent`` gives an in-process turn. Ordinary sessions keep the
     profile refresh semantics (re-read per turn, last-known-good per home); a config-only session
     takes its frozen explicit snapshot (never the profile); a following session takes the turn's one
-    profile read, whose ``providers`` its entries name; safe mode carries none."""
+    profile read, whose ``providers`` its entries name; safe mode carries none. A Kanban card pinned
+    to a self-hosted provider (``local_fallback_only``) takes the frozen self-hosted-only
+    restriction taken at launch: never the profile's live chain, which may carry the cloud
+    providers the pin was made to avoid."""
     if policy.safe_mode:
         return None
-    if policy.ignore_user_config or policy.followed_sections:
+    frozen_chain = policy.ignore_user_config or policy.followed_sections
+    if not frozen_chain and policy.kanban_json is not None:
+        frozen_chain = json.loads(policy.request_json or '{}').get('local_fallback_only') is True
+    if frozen_chain:
         from hermes_cli.fallback_config import get_fallback_chain
         return get_fallback_chain(policy.config(authority)) or None
     refresh = getattr(authority.runner, '_refresh_fallback_model', None)

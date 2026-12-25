@@ -65,13 +65,19 @@ def build_kanban_policy(connection, params, config):
 def kanban_launch_policy(task, cwd, config, private=None):
     """The launch policy a claimed card runs, its model resolved by ``task_model`` (shared with the
     dispatcher's pre-spawn refusal). Refuses ``invalid_params`` (field ``model``) only when nothing
-    can name one, before a receipt or a worker exists."""
+    can name one, before a receipt or a worker exists. A card pinned to a self-hosted provider keeps
+    its fallback chain on self-hosted providers (``local_fallback_only``): the pin is a locality
+    choice, so a failed local endpoint must not walk the profile's cloud ``fallback_providers``."""
     from gateway.session_policy import build_policy
-    from hermes_cli.kanban_worker_preflight import missing_model_detail, task_model
+    from hermes_cli.kanban_worker_preflight import (missing_model_detail, pinned_route_self_hosted,
+                                                    self_hosted_only_config, task_model)
     params = {'source': 'cli', 'cwd': cwd}
     for name, value in (('model', task.model_override), ('provider', task.provider_override), ('reasoning', task.reasoning_effort)):
         if value:
             params[name] = value
+    local_only = pinned_route_self_hosted(task, config)
+    if local_only:
+        config = self_hosted_only_config(config)
     policy = build_policy(params, config, private_secrets={} if private is None else private)
     if policy.model is None:
         model, unresolved = task_model(task, config)
@@ -79,6 +85,10 @@ def kanban_launch_policy(task, cwd, config, private=None):
             from hermes_constants import get_hermes_home
             raise AuthorityRefusal('invalid_params', field='model', detail=missing_model_detail(task.assignee, get_hermes_home()))
         policy = replace(policy, model=model)
+    if local_only:
+        request = json.loads(policy.request_json)
+        request['local_fallback_only'] = True
+        policy = replace(policy, request_json=json.dumps(request, sort_keys=True))
     return policy
 
 

@@ -102,6 +102,83 @@ def _self_hosted(base_url) -> bool:
     return is_local_endpoint(base_url)  # an IP literal by its scope: a global IPv6 has no dot but is public
 
 
+def _same_route_name(left: str, right: str) -> bool:
+    """Two spellings of one provider name: ``custom:qwen4`` and ``qwen4`` name the same route."""
+    norm = lambda name: name.strip().lower().removeprefix('custom:')
+    return bool(left) and norm(left) == norm(right)
+
+
+def pinned_route_self_hosted(task, config) -> bool:
+    """True when a pinned card's own route is self-hosted: its provider pin — or, for a model-only
+    pin, the profile's held provider — names an endpoint ``_self_hosted`` accepts. A named custom
+    provider's configured URL owns the answer; ``model.base_url`` counts only when the pin IS the
+    held route (a different provider pin does not inherit the held endpoint). An unresolvable pin
+    is not self-hosted: the stay-local restriction fires only on a route proven local."""
+    if not (getattr(task, 'model_override', None) or getattr(task, 'provider_override', None)):
+        return False
+    from hermes_cli.runtime_provider_custom import _get_named_custom_provider
+    block = config.get('model') if isinstance(config, dict) else None
+    held = dict(block) if isinstance(block, dict) else {}
+    held_provider = str(held.get('provider') or '').strip()
+    pin = str(getattr(task, 'provider_override', None) or '').strip() or held_provider
+    if not pin:
+        return False
+    named = _get_named_custom_provider(pin, config=config, resolve_credentials=False) or {}
+    url = str(named.get('base_url') or '').strip()
+    if not url and _same_route_name(pin, held_provider):
+        url = str(held.get('base_url') or '').strip()
+    return bool(url) and _self_hosted(url)
+
+
+def _entry_route_self_hosted(entry: dict, config: dict) -> bool:
+    """Whether one declared fallback entry's route is self-hosted: its own ``base_url``, else the
+    named custom provider's configured endpoint. An entry whose route cannot be resolved is NOT
+    treated as self-hosted — unknown locality never rides a stay-local card's chain."""
+    from hermes_cli.runtime_provider_custom import _get_named_custom_provider
+    url = str(entry.get('base_url') or '').strip()
+    if not url:
+        named = _get_named_custom_provider(str(entry.get('provider') or '').strip(),
+                                           config=config, resolve_credentials=False) or {}
+        url = str(named.get('base_url') or '').strip()
+    return bool(url) and _self_hosted(url)
+
+
+def self_hosted_only_config(config: dict) -> dict:
+    """A copy of *config* with every fallback declaration a card could walk limited to
+    self-hosted routes: ``fallback_providers``, legacy ``fallback_model`` and the per-task
+    ``auxiliary.<task>.fallback_chain`` lists. The caller's dict is never mutated; a key that
+    declared nothing is not created. Excluded entries are counted, never named: a declared entry
+    can carry an inline credential in any shape."""
+    result = dict(config)
+    dropped = 0
+    for key in ('fallback_providers', 'fallback_model'):
+        raw = config.get(key)
+        if raw is None:
+            continue
+        entries = raw if isinstance(raw, list) else [raw]
+        usable = [entry for entry in entries if isinstance(entry, dict)]
+        kept = [entry for entry in usable if _entry_route_self_hosted(entry, config)]
+        dropped += len(usable) - len(kept)
+        result[key] = kept
+    auxiliary = config.get('auxiliary')
+    if isinstance(auxiliary, dict):
+        restricted = {}
+        for task_name, task_config in auxiliary.items():
+            if isinstance(task_config, dict) and isinstance(task_config.get('fallback_chain'), list):
+                task_config = dict(task_config)
+                chain = task_config['fallback_chain']
+                usable = [entry for entry in chain if isinstance(entry, dict)]
+                kept = [entry for entry in usable if _entry_route_self_hosted(entry, config)]
+                dropped += len(usable) - len(kept)
+                task_config['fallback_chain'] = kept
+            restricted[task_name] = task_config
+        result['auxiliary'] = restricted
+    if dropped:
+        logger.info("stay-local card: %d non-self-hosted fallback entr%s excluded; the card's chain "
+                    "stays on self-hosted providers", dropped, 'y' if dropped == 1 else 'ies')
+    return result
+
+
 class ProfileConfigUnavailable(RuntimeError):
     """The assignee's config backend could not serve it: an infrastructure spawn failure, never "no model"."""
 
