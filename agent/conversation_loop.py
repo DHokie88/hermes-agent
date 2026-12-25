@@ -1650,6 +1650,12 @@ def _codex_app_server_turn(agent: Any, s: Any) -> Optional[dict[str, Any]]:
     return None
 
 
+def _restart_action(agent, s: _LoopState) -> str:
+    """What the loop does after the retry loop; a wait for the prepared summary skips the restart flags."""
+    wait, s._restart_for_prepared_pass = s._restart_for_prepared_pass, False
+    return "continue" if wait else _run_phase(apply_retry_restarts, agent, s).action
+
+
 def _run_conversation_turn(
     agent,
     user_message: Any,
@@ -1771,14 +1777,10 @@ def _run_conversation_turn(
         early_result = _run_api_retry_loop(agent, s)
         if early_result is not None:
             return early_result
-        if s._restart_for_prepared_pass:
-            s._restart_for_prepared_pass = False
-            continue
-
-        _rs = _run_phase(apply_retry_restarts, agent, s)
-        if _rs.action == "break":
+        _restart = _restart_action(agent, s)
+        if _restart == "break":
             break
-        if _rs.action == "continue":
+        if _restart == "continue":
             continue
 
         try:
