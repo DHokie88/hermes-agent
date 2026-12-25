@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import gateway.run as gateway_run
+from gateway import run_mcp_shutdown
 from gateway.config import HomeChannel, Platform
 from gateway.platforms.event import MessageEvent
 from gateway.restart import DEFAULT_GATEWAY_POST_INTERRUPT_GRACE_TIMEOUT, GATEWAY_SERVICE_RESTART_EXIT_CODE
@@ -389,7 +390,7 @@ async def test_shutdown_mcp_servers_nonblocking_keeps_loop_responsive():
     try:
         with patch("tools.mcp.runtime.shutdown_mcp_servers", wedged_shutdown):
             done = await asyncio.wait_for(
-                gateway_run._shutdown_mcp_servers_nonblocking(timeout=0.5),
+                run_mcp_shutdown.shutdown_mcp_servers_nonblocking(timeout=0.5),
                 timeout=5,
             )
     finally:
@@ -405,7 +406,7 @@ async def test_shutdown_mcp_servers_nonblocking_keeps_loop_responsive():
 async def test_shutdown_mcp_servers_nonblocking_completes_fast_path():
     calls = []
     with patch("tools.mcp.runtime.shutdown_mcp_servers", lambda **_kw: calls.append(1)):
-        done = await gateway_run._shutdown_mcp_servers_nonblocking(timeout=5)
+        done = await run_mcp_shutdown.shutdown_mcp_servers_nonblocking(timeout=5)
     assert done is True
     assert calls == [1]
 

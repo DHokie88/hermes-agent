@@ -25,7 +25,7 @@ import threading
 import time
 import traceback
 from collections import OrderedDict
-from contextvars import Context, copy_context
+from contextvars import copy_context
 from pathlib import Path
 from datetime import datetime
 from typing import Callable, Dict, Optional, Any, List, Tuple, cast
@@ -4211,88 +4211,6 @@ async def _await_thread_exit(
     while thread.is_alive() and asyncio.get_running_loop().time() < deadline:
         await asyncio.sleep(poll)
     return not thread.is_alive()
-
-
-async def _shutdown_mcp_servers_nonblocking(timeout: float = 5.0, config: Any = None) -> bool:
-    """Close MCP servers off-loop with a bounded wait; True when done within ``timeout``.
-    ``shutdown_mcp_servers()`` can block ~15s; on the loop thread short-grace supervisors (s6 3s)
-    SIGKILL us before ``mark_exited()`` runs, so every later boot reports a phantom unclean death.
-    On timeout shutdown proceeds and the daemon thread is left to finish or die.
-
-    Teardown is per served profile, under that profile's runtime scope — the mirror of startup
-    discovery (``_discover_mcp_tools_for_profiles``) and of the periodic reconcile chore. A
-    server's close path reads its own config/credentials at call time, so an unscoped shutdown on
-    a bare thread resolved every served profile's teardown against the LAUNCH home. The trailing
-    wildcard call (under the launch profile's own scope) stops the shared loop and reaps anything
-    the per-profile passes did not own.
-
-    ``timeout`` is a TOTAL budget: each pass gets ``timeout / (N + 1)``, because the default 15s
-    per-pass wait inside ``shutdown_mcp_servers`` let N profiles consume the whole caller budget and
-    the trailing wildcard pass — the only one that stops the shared loop — never ran.
-
-    The worker runs in a FRESH context, not ``copy_context()``: the caller may sit inside a served
-    profile's scope, and the trailing wildcard pass must run under the launch profile's own scope
-    (``launch_profile_scope_if_multiplexed`` binds the launch home) — inheriting the caller's made it
-    resolve the live home to that profile.
-
-    See #82874.
-    """
-    from tui_gateway.launch_profile_policy import launch_profile_scope_if_multiplexed
-
-    profile_homes = (
-        _multiplex_profile_homes(config) if getattr(config, "multiplex_profiles", False) else [])
-    # The trailing wildcard pass keeps a reserve of the budget, so it always runs. The
-    # per-profile passes run CONCURRENTLY, one thread each: a stdio close costs the server's
-    # process exit (~0.4s measured per server), so serial passes summed to ~12s for 30 profiles
-    # and blew the 5s budget before the wildcard pass started.
-    reserve = min(1.0, timeout / 2)
-    profile_budget = max(0.0, timeout - reserve)
-    started = time.monotonic()
-
-    def _profile_pass(profile_name: str, profile_home: Path) -> None:
-        from tools.mcp.runtime import shutdown_mcp_servers
-        from tools.mcp.models import current_registry_scope
-        try:
-            with _profile_runtime_scope(Path(profile_home), hydrate_secrets=False):
-                shutdown_mcp_servers(scope=current_registry_scope(), timeout=profile_budget)
-        except Exception:
-            logger.debug("MCP shutdown raised for profile '%s'", profile_name, exc_info=True)
-
-    all_profiles_done = threading.Event()
-
-    def _do() -> None:
-        from tools.mcp.runtime import shutdown_mcp_servers
-        workers = [
-            # health: allow HX012 -- fresh context per profile pass (its own scope, not the caller's)
-            threading.Thread(target=Context().run, args=(_profile_pass, name, home),
-                             name=f"mcp-shutdown-{name}", daemon=True)
-            for name, home in profile_homes
-        ]
-        for worker in workers:
-            worker.start()
-        deadline = time.monotonic() + profile_budget
-        for worker in workers:
-            worker.join(max(0.0, deadline - time.monotonic()))
-        if not any(worker.is_alive() for worker in workers):
-            all_profiles_done.set()  # a wedged profile pass is still a miss, not a success
-        # Whatever the profile passes did not use goes to the trailing pass (never below the reserve).
-        remaining = max(reserve, timeout - (time.monotonic() - started))
-        try:
-            with launch_profile_scope_if_multiplexed():
-                shutdown_mcp_servers(timeout=remaining)
-        except Exception:
-            logger.debug("MCP shutdown raised", exc_info=True)
-
-    # health: allow HX012 -- a FRESH context on purpose: spawn_context_thread would inherit the caller's profile scope
-    thread = threading.Thread(target=Context().run, args=(_do,), name="mcp-shutdown", daemon=True)
-    thread.start()
-    done = await _await_thread_exit(thread, timeout=timeout)
-    done = done and all_profiles_done.is_set()
-    if not done:
-        logger.warning(
-            "MCP shutdown did not finish within %.1fs; continuing gateway "
-            "teardown (background thread will be reaped at process exit)", timeout)
-    return done
 
 
 def _shutdown_gateway_health_export(runner: Any) -> None:

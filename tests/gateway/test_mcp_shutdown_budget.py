@@ -1,4 +1,4 @@
-"""Gateway MCP teardown stays inside its budget with many profiles (see t_4d0b3322).
+"""Gateway MCP teardown stays inside its budget with many profiles.
 
 Measured on 5b2838f0a2a: each per-profile pass costs the close of that profile's stdio server
 (about 0.4s, the server's process exit), and the passes ran one after another, so 30 profiles
@@ -18,7 +18,8 @@ from unittest.mock import patch
 
 import pytest
 
-import gateway.run as gateway_run
+from gateway import run_mcp_shutdown
+from gateway.run import _profile_runtime_scope
 from tests.tools.mcp.fixtures import reset_mcp_state
 
 REPO = Path(__file__).resolve().parents[2]
@@ -36,7 +37,7 @@ def _profile_homes(root: Path, n: int) -> list[tuple[str, Path]]:
 
 
 @pytest.mark.asyncio
-async def test_thirty_profiles_one_stuck_server_ends_in_budget_and_last_pass_runs(tmp_path, monkeypatch):
+async def test_thirty_profiles_one_stuck_server_ends_in_budget_and_last_pass_runs(tmp_path, monkeypatch, caplog):
     homes = _profile_homes(tmp_path, 30)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "launch"))
     calls: list[dict] = []
@@ -57,13 +58,13 @@ async def test_thirty_profiles_one_stuck_server_ends_in_budget_and_last_pass_run
     try:
         with reset_mcp_state(), patch("tools.mcp.runtime.shutdown_mcp_servers", fake_shutdown):
             t0 = time.monotonic()
-            done = await gateway_run._shutdown_mcp_servers_nonblocking(timeout=budget, config=config)
+            await run_mcp_shutdown.shutdown_mcp_servers_nonblocking(timeout=budget, config=config)
             elapsed = time.monotonic() - t0
     finally:
         release.set()
 
     assert elapsed <= budget + 0.5, f"teardown took {elapsed:.2f}s against a {budget}s budget"
-    assert done is False  # the stuck server is reported, not hidden
+    assert "mcp-shutdown-p00" in caplog.text  # the stuck profile is named, not hidden
     trailing = [c for c in calls if c["scope"] is None]
     assert trailing, "the trailing wildcard pass never ran"
     assert trailing[-1]["start"] - t0 < budget  # it started inside the budget
@@ -73,7 +74,7 @@ async def test_thirty_profiles_one_stuck_server_ends_in_budget_and_last_pass_run
 
 
 @pytest.mark.asyncio
-async def test_no_mcp_child_survives_the_stop(tmp_path, monkeypatch):
+async def test_no_mcp_child_survives_the_stop(tmp_path, monkeypatch, caplog):
     """Real stdio children: one closes cleanly, one ignores close. After the stop none is left."""
     import json
     import os
@@ -91,7 +92,6 @@ async def test_no_mcp_child_survives_the_stop(tmp_path, monkeypatch):
     (homes[0][1] / "config.yaml").write_text(json.dumps({"mcp_servers": {"fast": fast}}), encoding="utf-8")
     (homes[1][1] / "config.yaml").write_text(json.dumps({"mcp_servers": {"stuck": stuck}}), encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(launch))
-    from gateway.run import _profile_runtime_scope
 
     with reset_mcp_state():
         for _name, home in homes:
@@ -119,10 +119,11 @@ async def test_no_mcp_child_survives_the_stop(tmp_path, monkeypatch):
 
         before = children()
         assert len(before) >= 2, f"expected both real servers running, saw {before}"
-        await gateway_run._shutdown_mcp_servers_nonblocking(timeout=5.0, config=config)
+        await run_mcp_shutdown.shutdown_mcp_servers_nonblocking(timeout=5.0, config=config)
         deadline = time.monotonic() + 5.0
         left = children()
         while left and time.monotonic() < deadline:
             await asyncio.sleep(0.1)
             left = children()
     assert left == [], f"MCP children left after the stop: {left}"
+    assert "stuck of profile 'p01' did not close" in caplog.text

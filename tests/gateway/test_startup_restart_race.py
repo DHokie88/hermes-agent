@@ -373,7 +373,7 @@ async def test_failure_exit_still_stops_cron_housekeeping_and_mcp(monkeypatch, s
     async def fake_mcp_shutdown(*_args, **_kwargs):
         stopped.append("mcp")
 
-    monkeypatch.setattr(gateway_run, "_shutdown_mcp_servers_nonblocking", fake_mcp_shutdown)
+    monkeypatch.setattr("gateway.run_mcp_shutdown.shutdown_mcp_servers_nonblocking", fake_mcp_shutdown)
     drain = gateway_run._await_thread_exit
 
     async def observe_drain(thread, **kwargs):
