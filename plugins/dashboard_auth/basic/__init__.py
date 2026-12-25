@@ -65,6 +65,10 @@ def hash_password(password: str) -> str:
     salt = secrets.token_bytes(_SCRYPT_SALT_BYTES)
     dk = hashlib.scrypt(
         password.encode("utf-8"), salt=salt, n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P, dklen=_SCRYPT_DKLEN, maxmem=0)
+    return _encode_hash(salt, dk)
+
+
+def _encode_hash(salt: bytes, dk: bytes) -> str:
     salt_b64, dk_b64 = base64.b64encode(salt).decode(), base64.b64encode(dk).decode()
     return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${salt_b64}${dk_b64}"
 
@@ -115,8 +119,9 @@ def _verify_password(password: str, encoded: str) -> bool:
 
 
 # Verified against when the username is unknown so "no such user" and "wrong
-# password" take comparable time.
-_DUMMY_HASH = hash_password("dummy-password-for-constant-time-verify")
+# password" take comparable time. The digest is random, not derived: no password matches it,
+# verifying costs the same scrypt, and no profile's plugin load pays for a derivation.
+_DUMMY_HASH = _encode_hash(secrets.token_bytes(_SCRYPT_SALT_BYTES), secrets.token_bytes(_SCRYPT_DKLEN))
 
 
 # ---- Token signing (stateless HMAC-signed blobs) ----
