@@ -88,6 +88,33 @@ def test_a_warning_on_a_failure_that_finished_ahead_is_stored_and_sent(tmp_path,
     assert "its row stays as saved" not in caplog.text
 
 
+def test_a_compaction_between_the_stored_row_and_the_rewrite_leaves_one_active_row(tmp_path, worker, caplog):
+    # The review's untested path. B and C are stored ahead of A (moment one); the owner then compacts the session with
+    # a watermark captured before they arrived, so they are the concurrent tail the compaction clones; only then the
+    # guard's warning rewrites the stored rows (moment two). The rewrite must land on the compaction's clone: one
+    # active row per call, equal to the live row -- never a second row, and never a refusal.
+    calls = _calls("A", "B", "C")
+    for call in calls:
+        call["function"]["arguments"] = json.dumps({"query": call["id"]})
+    agent, _owner, messages = worker(calls)
+    watermark = agent._session_db.get_active_message_watermark("w")  # the user row and the request, nothing else yet
+    with caplog.at_level(logging.INFO), _Batch(agent, messages, calls=calls, result=lambda _cid: _FAILED) as batch:
+        _rows_while_a_runs(tmp_path, 2)
+        # B and C finished above the watermark: the compaction archives their originals and clones them (one summary,
+        # two clones), leaving the clones the rewrite's target.
+        assert agent._session_db.archive_and_compact(
+            "w", [{"role": "user", "content": "summary"}], watermark=watermark, held_for_cas=messages) == 3
+        batch.finish()
+
+    live = _live_tool_rows(messages)
+    assert [call_id for call_id, _content in live] == ["call_A", "call_B", "call_C"]
+    assert "[Tool loop warning: same_tool_failure_warning; count=3" in live[2][1]
+    fresh = _fresh_tool_rows(tmp_path, "w")
+    assert sorted(fresh) == sorted(live)  # every live row has exactly one active twin, equal to it
+    assert sorted(call_id for call_id, _content in fresh) == ["call_A", "call_B", "call_C"]  # one active row per call
+    assert "its row stays as saved" not in caplog.text
+
+
 def test_a_stub_for_a_repeat_that_finished_ahead_is_stored_and_later_writes_continue(tmp_path, worker):
     calls = _calls("A", "B")
     agent, _owner, messages = worker(calls)
