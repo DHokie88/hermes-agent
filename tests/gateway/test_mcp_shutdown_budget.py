@@ -76,6 +76,33 @@ async def test_thirty_profiles_one_stuck_server_ends_in_budget_and_last_pass_run
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reap_s, done", [(30.0, False), (1.5, True)], ids=["past-budget", "inside-budget"])
+async def test_done_only_when_no_profile_pass_is_still_running(tmp_path, monkeypatch, reap_s, done):
+    """A profile pass that stops the idle loop can still be reaping after the last pass returned."""
+    homes = _profile_homes(tmp_path, 2)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "launch"))
+    release = threading.Event()
+
+    def fake_shutdown(*, scope=None, names=None, timeout=15.0):
+        if scope is not None and scope.endswith("p00"):
+            release.wait(reap_s)  # the last pass, with nothing left to close, returns at once
+
+    config = SimpleNamespace(multiplex_profiles=True, _runtime_profile_homes=homes)
+    budget = 2.0  # the profile passes get half of it
+    try:
+        with reset_mcp_state(), patch("tools.mcp.runtime.shutdown_mcp_servers", fake_shutdown):
+            t0 = time.monotonic()
+            answer = await run_mcp_shutdown.shutdown_mcp_servers_nonblocking(timeout=budget, config=config)
+            elapsed = time.monotonic() - t0
+            running = [t.name for t in threading.enumerate() if t.name == "mcp-shutdown-p00"]
+    finally:
+        release.set()
+
+    assert (answer, bool(running)) == (done, not done)
+    assert elapsed <= budget + 0.5, f"teardown took {elapsed:.2f}s against a {budget}s budget"
+
+
+@pytest.mark.asyncio
 async def test_each_pass_reads_its_own_profile_and_the_last_pass_the_launch_profile(tmp_path, monkeypatch):
     """Multiplexed, stopped from inside one profile's scope: no pass may read another's home or secrets."""
     launch = tmp_path / "launch"

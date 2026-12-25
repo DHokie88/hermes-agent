@@ -52,10 +52,14 @@ def _close_all_servers(profile_homes: list, timeout: float) -> None:
             shutdown_mcp_servers(timeout=max(reserve, started + timeout - time.monotonic()))
     except Exception:
         logger.debug("MCP shutdown raised", exc_info=True)
+    # The last pass returns at once when a profile pass already took the idle loop, though that one
+    # may still be reaping. This thread ends with the last pass to end; the caller's wait bounds it.
+    for worker in workers:
+        worker.join()
 
 
 async def shutdown_mcp_servers_nonblocking(timeout: float = 5.0, config: Any = None) -> bool:
-    """Close MCP servers off-loop with a bounded wait; True when done within ``timeout``.
+    """Close MCP servers off-loop with a bounded wait; True when every pass ended within ``timeout``.
     ``shutdown_mcp_servers()`` can block ~15s; on the loop thread short-grace supervisors (s6 3s)
     SIGKILL us before ``mark_exited()`` runs, so every later boot reports a phantom unclean death.
     On timeout shutdown proceeds and the daemon thread is left to finish or die.
