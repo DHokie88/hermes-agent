@@ -120,6 +120,24 @@ def test_receive_failure_after_the_peers_disconnect_was_read_is_quiet(monkeypatc
     assert "reason=client_left" in closed
 
 
+class _CutByServerBeforeRead(WebSocket):
+    async def accept(self, subprotocol=None, headers=None):
+        self.scope["extensions"] = {SERVER_CUT_EXTENSION: True}
+        await super().accept(subprotocol, headers)
+
+
+async def _refuse_read_after_cut(ws, _transport):
+    # a cut whose failed send left the app's next receive refused: what the read loop meets
+    raise RuntimeError('Need to call "accept" first')
+
+
+def test_read_refused_after_a_server_cut_is_not_logged_as_a_failure(monkeypatch, caplog):
+    _, errors, closed, _ = _run(monkeypatch, caplog, _refuse_read_after_cut, socket=_CutByServerBeforeRead)
+
+    assert errors == []
+    assert "reason=server_cut" in closed
+
+
 class _BrokenReadySend(WebSocket):
     async def send_text(self, data):
         raise RuntimeError("send broke on our side")

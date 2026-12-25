@@ -1009,6 +1009,8 @@ async def _read_next_frame(ws: Any, lanes: _WSDispatchLanes, peer: str) -> tuple
         lanes.disconnect_reason = f"client_disconnect(code={getattr(exc, 'code', None)},reason={getattr(exc, 'reason', None)})"
         return None
     except Exception as exc:  # health: allow BLE001 -- read-loop boundary: logs the traceback (_log.exception), a name ruff does not treat as a logger
+        if _cut_by_server(ws):  # the drain guard cut the socket: nothing failed here, the teardown names the cut
+            return None
         if _peer_has_left(ws, lanes.transport, exc):
             lanes.disconnect_reason = "client_left"
             return None
