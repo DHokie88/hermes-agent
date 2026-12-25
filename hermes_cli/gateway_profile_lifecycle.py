@@ -192,6 +192,43 @@ def _replace_listener(args) -> None:
     print(f"Webapp listener {outcome.old_listener_pid} → {outcome.new_listener_pid}; gateway {outcome.gateway_pid} kept running.")
 
 
+def _lifecycle_caller_is_own_served_run(name: str) -> bool:
+    """True when this CLI process is a gateway-served run of the profile ``name`` is about to
+    unserv — a dispatcher-spawned kanban worker (or other served session) whose OWN profile is
+    ``name``, so an unserv of ``name`` interrupts the very run issuing this command.
+
+    ``HERMES_PROFILE`` is the dispatcher's pin on its workers (``gateway.session_kanban.
+    bind_worker_context``); ``-p`` rewrites ``HERMES_HOME`` (which ``_current_profile_name`` reads)
+    but never ``HERMES_PROFILE``, so ``hermes -p default gateway restart`` resolves to ``default``
+    and never matches a worker of another profile. The served-session marker (``HERMES_KANBAN_TASK``
+    or ``HERMES_SESSION_SOURCE``) is absent for a person at a normal terminal, so their command —
+    with or without ``-p`` — is untouched.
+    """
+    import os
+    caller = (os.environ.get("HERMES_PROFILE") or "").strip()
+    if not caller or caller != name:
+        return False
+    return bool((os.environ.get("HERMES_KANBAN_TASK") or "").strip()) or bool(
+        (os.environ.get("HERMES_SESSION_SOURCE") or "").strip())
+
+
+def _refuse_lifecycle_from_own_run(name: str, command: str) -> None:
+    """Refuse a named-profile stop/restart issued from inside a run of that same profile.
+
+    The unserve would interrupt the run giving the command (the incident: adam's runs 1996/1997,
+    exit 130, "owner admission settled interrupted"). Name the whole-gateway command instead: it
+    addresses ``default``, which never unservs this run's own profile (card t_be05866d)."""
+    from hermes_cli import gateway as gw
+    verb = "restart" if command == "restart" else "stop"
+    suffix = " --yes" if command == "restart" else ""
+    gw.print_error(
+        f"Refusing to {verb} profile '{name}' from inside a run of '{name}' — unserving '{name}' "
+        f"would interrupt this run; to {verb} the whole gateway instead, run "
+        f"`hermes -p default gateway {verb}{suffix}`."
+    )
+    raise SystemExit(1)
+
+
 def profile_lifecycle(command: str, args) -> bool:
     """True when a command was handled without a service-manager action."""
     from hermes_cli import gateway as gw
@@ -238,6 +275,12 @@ def profile_lifecycle(command: str, args) -> bool:
     if owner is None and not gw.named_profile_served_by_running_multiplexer():
         return False
     host_home = owner.home if owner is not None else get_default_hermes_root()
+    # Card t_be05866d: a worker restarting/stopping the very profile its own run is served by would
+    # unserv that run mid-flight (the incident: adam's runs 1996/1997, exit 130). The live-work guard
+    # below keys off the host's session report and --yes waves it through, so refuse here on the
+    # worker's own markers instead.
+    if _lifecycle_caller_is_own_served_run(name):
+        _refuse_lifecycle_from_own_run(name, command)
     # Unserving stops this profile's executing turns: the live-work policy applies before the teardown.
     from hermes_cli.gateway_lifecycle_guards import refuse_while_sessions_live
     refuse_while_sessions_live(command, args, host_home=host_home, profile=name)

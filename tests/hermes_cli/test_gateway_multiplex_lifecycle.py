@@ -92,6 +92,69 @@ def test_cli_lifecycle_orders_marker_before_socket(homes, monkeypatch, capsys, v
             'start': "Profile 'worker' served", 'restart': "Profile 'worker' restarted"}[verb] in output
 
 
+@pytest.mark.parametrize('verb', ['restart', 'stop'])
+def test_a_worker_is_refused_when_it_unserves_the_profile_serving_its_own_run(homes, monkeypatch, capsys, verb):
+    """Card t_be05866d: a dispatcher-spawned worker whose own run is served by profile 'worker' is
+    refused — with the whole-gateway command named — when it runs ``hermes gateway <verb>`` for that
+    same profile, instead of having its run unserved out from under it (the incident: adam's runs
+    1996/1997, exit 130). The live-work guard cannot see this run and --yes waves it through, so the
+    refusal keys off the worker's own markers (bind_worker_context)."""
+    from gateway import control_socket
+    from hermes_cli import gateway as gw, gateway_lifecycle_guards
+    from hermes_cli.gateway_profile_lifecycle import profile_lifecycle
+    root, secondary = homes
+    owner = SimpleNamespace(home=root, profile_label='default', profiles=('default', 'worker'),
+                            describe=lambda: 'test host')
+    monkeypatch.setenv('HERMES_HOME', str(secondary))
+    monkeypatch.setattr(gw, '_current_profile_name', lambda: 'worker')
+    monkeypatch.setattr(gw, 'find_gateway_pids', lambda **kw: [])
+    monkeypatch.setattr(gw, '_served_by_another_host_gateway', lambda *a: owner)
+    monkeypatch.setattr(gw, 'named_profile_served_by_running_multiplexer', lambda *a: True)
+    # The worker's own markers, pinned by the dispatcher (bind_worker_context).
+    monkeypatch.setenv('HERMES_PROFILE', 'worker')
+    monkeypatch.setenv('HERMES_KANBAN_TASK', 't_17fd1d01')
+    monkeypatch.setenv('HERMES_SESSION_SOURCE', 'kanban')
+    # The live-work guard cannot see this run; keep it out of the way so the test observes only the
+    # worker-marker refusal.
+    monkeypatch.setattr(gateway_lifecycle_guards, 'refuse_while_sessions_live', lambda *a, **kw: None)
+    calls = []
+
+    def unserve(home, name):
+        calls.append('unserve')
+        return {'unserved': name, 'served_profiles': ['default']}
+
+    def serve(home, name):
+        calls.append('serve')
+        return {'served': name, 'served_profiles': ['default', name]}
+
+    monkeypatch.setattr(control_socket, 'request_unserve_profile', unserve, raising=False)
+    monkeypatch.setattr(control_socket, 'request_serve_profile_hot', serve, raising=False)
+
+    with pytest.raises(SystemExit) as result:
+        profile_lifecycle(verb, SimpleNamespace())
+    assert result.value.code != 0
+    # The profile serving the worker was never unserved: the run survived the command.
+    assert calls == []
+    whole = 'restart' if verb == 'restart' else 'stop'
+    suffix = ' --yes' if verb == 'restart' else ''
+    assert f'hermes -p default gateway {whole}{suffix}' in capsys.readouterr().out
+
+
+def test_a_worker_using_the_default_profile_restart_is_not_refused(homes, monkeypatch):
+    """Card t_be05866d: the whole-gateway workaround (``hermes -p default gateway restart``) keeps
+    working for a worker — it addresses 'default', never the worker's own profile, so the named-profile
+    lifecycle short-circuits before the refusal and the command is untouched."""
+    from hermes_cli import gateway as gw
+    from hermes_cli.gateway_profile_lifecycle import profile_lifecycle
+    root, _ = homes
+    monkeypatch.setenv('HERMES_HOME', str(root))
+    monkeypatch.setattr(gw, '_current_profile_name', lambda: 'default')
+    monkeypatch.setenv('HERMES_PROFILE', 'worker')
+    monkeypatch.setenv('HERMES_KANBAN_TASK', 't_17fd1d01')
+    monkeypatch.setenv('HERMES_SESSION_SOURCE', 'kanban')
+    assert profile_lifecycle('restart', SimpleNamespace()) is False
+
+
 def test_restart_after_stop_unparks_and_serves_the_profile(homes, monkeypatch, capsys):
     from hermes_cli import gateway as gw
     from gateway import control_socket
