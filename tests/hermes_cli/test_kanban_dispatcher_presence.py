@@ -39,17 +39,18 @@ def layout(tmp_path, monkeypatch):
     return root, profile
 
 
-def _fake_gateway(monkeypatch, pid: int | None) -> None:
-    """Stand in for a live gateway process the way the existing liveness tests do."""
-    monkeypatch.setattr(gateway_status, "get_running_pid", lambda *a, **k: pid)
-    monkeypatch.setattr(gateway_status, "get_running_pid_cached", lambda *a, **k: pid)
+def _fake_gateway(monkeypatch, *homes: Path) -> None:
+    """A live gateway (pid 4242) for exactly these homes; every other home has none."""
+    pid_files = {home / "gateway.pid" for home in homes}
+    monkeypatch.setattr(gateway_status, "get_running_pid", lambda path=None, **k: 4242 if path in pid_files else None)
+    monkeypatch.setattr(gateway_status, "multiplexer_liveness_for_profile", lambda home: None)
 
 
 def test_profile_opt_out_does_not_warn_when_root_gateway_dispatches(layout, monkeypatch):
     root, profile = layout
     _write_config(root, dispatch=True)
     _write_config(profile, dispatch=False)  # the caller's own, deliberate opt-out
-    _fake_gateway(monkeypatch, pid=4242)
+    _fake_gateway(monkeypatch, root)
 
     running, message = kanban_cli._check_dispatcher_presence()
 
@@ -61,7 +62,7 @@ def test_warns_when_dispatching_root_gateway_has_dispatch_off(layout, monkeypatc
     root, profile = layout
     _write_config(root, dispatch=False)
     _write_config(profile, dispatch=True)  # caller's setting must not hide the real one
-    _fake_gateway(monkeypatch, pid=4242)
+    _fake_gateway(monkeypatch, root)
 
     running, message = kanban_cli._check_dispatcher_presence()
 
@@ -74,7 +75,7 @@ def test_no_gateway_keeps_the_present_message(layout, monkeypatch):
     root, profile = layout
     _write_config(root, dispatch=True)
     _write_config(profile, dispatch=True)
-    _fake_gateway(monkeypatch, pid=None)
+    _fake_gateway(monkeypatch)
 
     running, message = kanban_cli._check_dispatcher_presence()
 
@@ -87,7 +88,7 @@ def test_missing_dispatch_key_defaults_to_dispatching(layout, monkeypatch):
     root, profile = layout
     _write_config(root, dispatch=None)  # no kanban section: DEFAULT_CONFIG says dispatch on
     _write_config(profile, dispatch=False)
-    _fake_gateway(monkeypatch, pid=4242)
+    _fake_gateway(monkeypatch, root)
 
     running, _ = kanban_cli._check_dispatcher_presence()
 
@@ -99,6 +100,67 @@ def test_unreadable_root_config_stays_silent(layout, monkeypatch):
     root.mkdir(parents=True, exist_ok=True)
     (root / "config.yaml").write_text("kanban: [unclosed\n", encoding="utf-8")
     _write_config(profile, dispatch=False)
-    _fake_gateway(monkeypatch, pid=4242)
+    _fake_gateway(monkeypatch, root)
+
+    assert kanban_cli._check_dispatcher_presence() == (True, "")
+
+
+@pytest.mark.parametrize("root_gateway_runs", [False, True])
+def test_profile_with_its_own_dispatching_gateway_does_not_warn(layout, monkeypatch, root_gateway_runs):
+    root, profile = layout
+    _write_config(root, dispatch=False)
+    _write_config(profile, dispatch=True)
+    _fake_gateway(monkeypatch, profile, *([root] if root_gateway_runs else []))
+
+    assert kanban_cli._check_dispatcher_presence() == (True, "gateway pid=4242, dispatch enabled")
+
+
+def test_profile_gateway_with_dispatch_off_names_the_profile_config(layout, monkeypatch):
+    root, profile = layout
+    _write_config(root, dispatch=True)  # on, but no gateway runs there
+    _write_config(profile, dispatch=False)
+    _fake_gateway(monkeypatch, profile)
+
+    running, message = kanban_cli._check_dispatcher_presence()
+
+    assert running is False
+    assert str(profile / "config.yaml") in message
+
+
+def test_dashboard_profile_argument_is_the_home_that_is_asked(layout, monkeypatch):
+    root, _ = layout
+    other = root / "profiles" / "other"
+    _write_config(root, dispatch=True)
+    _write_config(other, dispatch=True)
+    _fake_gateway(monkeypatch, other)
+
+    assert kanban_cli._check_dispatcher_presence(other)[0] is True
+    assert kanban_cli._check_dispatcher_presence()[0] is False
+
+
+def test_multiplexed_profile_follows_the_root_setting(layout, monkeypatch):
+    root, profile = layout
+    _write_config(root, dispatch=False)
+    _write_config(profile, dispatch=True)
+    _fake_gateway(monkeypatch)
+    monkeypatch.setattr(
+        gateway_status, "multiplexer_liveness_for_profile",
+        lambda home: (4242, {}) if home == profile else None)
+
+    running, message = kanban_cli._check_dispatcher_presence()
+
+    assert running is False
+    assert str(root / "config.yaml") in message
+
+
+def test_failed_probe_claims_nothing(layout, monkeypatch):
+    root, profile = layout
+    _write_config(root, dispatch=False)
+    _write_config(profile, dispatch=False)
+
+    def broken(*args, **kwargs):
+        raise OSError("probe failed")
+
+    monkeypatch.setattr(gateway_status, "get_running_pid", broken)
 
     assert kanban_cli._check_dispatcher_presence() == (True, "")

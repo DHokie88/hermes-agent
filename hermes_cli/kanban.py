@@ -122,38 +122,42 @@ def _check_dispatcher_presence(hermes_home: Optional[Path] = None) -> tuple[bool
     Fails OPEN (probe/config errors -> ``(True, "")``) — a missed warning beats crying wolf.
 
     The dispatcher is machine-wide (its singleton lock and the board live under ``kanban_home()``), so
-    the gateway that dispatches is the one serving that root and the setting is read from that root's
-    config.yaml, never from the calling profile's: profiles that opt out of dispatch (false on purpose)
-    must not be told their gateway is off while the root gateway dispatches.
+    the root's gateway is asked first, with the root's own config.yaml: a profile that opts out of
+    dispatch on purpose must not be told so while the root gateway dispatches. A profile can also run
+    its OWN gateway, which dispatches when the root's does not, so the caller's home is asked next
+    with its own config. A profile served by the root multiplexer (#71211) follows the root's setting.
 
-    ``hermes_home`` scopes the liveness probe to a profile dir (dashboard backend), which the dashboard
-    passes because its backend can run under a different HERMES_HOME than the request's profile
-    (#71211); the profile's gateway is then found through the multiplexer rung. CLI callers pass None
-    and probe the root.
+    ``hermes_home`` names the caller's home when it is not this process's (the dashboard backend can run
+    under another HERMES_HOME than the profile a request targets); CLI callers pass None.
     """
     from hermes_cli.kanban_db import kanban_home
+    from hermes_constants import get_hermes_home
 
     root = kanban_home()
-    try:
-        from gateway.status import resolve_gateway_liveness  # type: ignore
+    off_config: Optional[Path] = None
+    for home in dict.fromkeys((root, Path(hermes_home or get_hermes_home()))):
+        try:
+            from gateway.status import resolve_gateway_liveness  # type: ignore
 
-        # Same ladder as the dashboard status endpoints so PID-file-less / cross-container gateways
-        # aren't misreported; use_cache=False because this one-shot probe must see the state now.
-        liveness = resolve_gateway_liveness(profile_dir=hermes_home or root, use_cache=False)
-    except Exception:
-        return (True, "")  # can't probe — silent
-    if liveness.probe_error:  # resolver swallows per-rung failures; "can't tell" != "no gateway"
-        return (True, "")
-    pid = liveness.pid
-    dispatch = _dispatch_in_gateway_setting(root)
-    if dispatch is None:  # config unreadable: can't tell what the gateway does -> stay silent
-        return (True, "")
-    # Even if the gateway is up, dispatch_in_gateway may be off (can't tell -> assume default).
-    if pid and dispatch:
-        return (True, f"gateway pid={pid}, dispatch enabled")
-    if pid:
+            # Same ladder as the dashboard status endpoints so PID-file-less / cross-container gateways
+            # aren't misreported; use_cache=False because this one-shot probe must see the state now.
+            liveness = resolve_gateway_liveness(profile_dir=home, use_cache=False)
+        except Exception:
+            return (True, "")  # can't probe — silent
+        if liveness.probe_error:  # resolver swallows per-rung failures; "can't tell" != "no gateway"
+            return (True, "")
+        if not liveness.pid:
+            continue
+        config_home = root if liveness.source == "multiplexer" else home
+        dispatch = _dispatch_in_gateway_setting(config_home)
+        if dispatch is None:  # config unreadable: can't tell what the gateway does -> stay silent
+            return (True, "")
+        if dispatch:
+            return (True, f"gateway pid={liveness.pid}, dispatch enabled")
+        off_config = off_config or config_home / "config.yaml"
+    if off_config:
         return (False, "Gateway is running but kanban.dispatch_in_gateway=false in "
-                f"{root / 'config.yaml'} — the task will sit in 'ready' until you flip it "
+                f"{off_config} — the task will sit in 'ready' until you flip it "
                 "back on and restart the gateway, OR run the legacy "
                 "standalone daemon (`hermes kanban daemon --force`).")
     return (False, "No gateway is running — the task will sit in 'ready' until you "
