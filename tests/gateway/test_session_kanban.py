@@ -77,6 +77,7 @@ def test_real_dispatcher_lifecycle(tmp_path, mode):
     assert receipt['tools'] and receipt['task_context'] and receipt['skill_context'] and receipt['hook_effect']
     assert receipt['admissions'] == 1 and receipt['retry_same_session']
     assert receipt['goal_continuation'] and receipt['stable_prefix']
+    assert receipt['other_card_read']  # the live route reaches the tool: a local worker reads the board
     print(json.dumps(receipt))
 
 

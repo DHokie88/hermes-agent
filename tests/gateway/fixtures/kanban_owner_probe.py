@@ -44,6 +44,9 @@ class Model(BaseHTTPRequestHandler):
             continuation = has_result
             message = {'role': 'assistant', 'content': None, 'tool_calls': [{'index': 0, 'id': 'owned-complete',
                 'type': 'function', 'function': {'name': 'kanban_complete' if continuation else 'kanban_comment', 'arguments': json.dumps({'summary': 'Owned probe complete'} if continuation else {'body': 'Owned first turn'})}}]}
+            if not continuation:  # a second call in the same round: a local worker reads another card
+                message['tool_calls'].append({'index': 1, 'id': 'owned-show', 'type': 'function', 'function': {
+                    'name': 'kanban_show', 'arguments': json.dumps({'task_id': self.server.other_card})}})
             finish = 'tool_calls'
         payload = json.dumps({'id': 'owned', 'choices': [{'index': 0, 'message': message, 'finish_reason': finish}],
             'usage': {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}}).encode()
@@ -92,6 +95,8 @@ def main():
     os.environ['HERMES_KANBAN_CRASH_GRACE_SECONDS'] = '0'
     kb.create_board('owned')  # explicit creation; connect() never creates a board (#43243)
     with closing(connect(board='owned')) as conn:
+        peer.other_card = kb.create_task(conn, title='Other card', body='OTHER_CARD_SENTINEL', assignee='default',
+            initial_status='blocked')
         tid = kb.create_task(conn, title='KANBAN_TASK_SENTINEL', body='Acceptance: finish owned card', assignee='default',
             workspace_kind='dir', workspace_path=str(workspace), skills=['owned-skill'],
             goal_mode=peer.mode == 'complete', goal_max_turns=2,
@@ -191,6 +196,7 @@ def main():
             prefixes = [json.dumps([m for m in r['messages'] if m['role'] in {'system', 'developer'}]) for r in turns]
             receipt.update(goal_continuation=len(turns) >= 4, stable_prefix=len(set(prefixes)) == 1,
                 retry_same_session=same, tools='kanban_complete' in wire,
+                other_card_read='OTHER_CARD_SENTINEL' in wire,
                 task_context='KANBAN_TASK_SENTINEL' in wire, skill_context='KANBAN_SKILL_SENTINEL' in wire,
                 hook_effect=(home / 'hook-effect').exists())
     finally:

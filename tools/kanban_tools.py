@@ -689,41 +689,19 @@ def inject_new_comments_from_env(agent: Any) -> bool:
 
 # --- Handlers ---
 
-_READ_TRUSTED_PROVIDERS = frozenset({"openai-codex", "anthropic"})
-# Loopback relay ports that front cloud services: loopback, but not local.
-_CLOUD_RELAY_PORTS = frozenset(range(18083, 18087))
 _READ_REFUSAL = (
     "refused: this worker runs on a cloud provider (not local, openai-codex or anthropic), so it "
     "may read only its own card and the results of its direct parents. {tid} is neither. Ask the "
     "orchestrator to put the text you need in your own card.")
 
 
-def _worker_provider_local_or_trusted() -> bool:
-    """True when this worker's real runtime provider is openai-codex, anthropic or a local endpoint.
-    Unknown, unresolvable or cloud providers return False (restricted); the check fails closed."""
-    from urllib.parse import urlparse
-    try:
-        from agent.model_metadata import is_local_endpoint
-        from hermes_cli.runtime_provider import resolve_runtime_provider
-        rt = resolve_runtime_provider()
-    except Exception:  # health: allow BLE001 -- unknown provider must fail closed to restricted
-        return False
-    provider = str(rt.get("provider") or "").strip().lower()
-    if not provider:
-        return False
-    if provider in _READ_TRUSTED_PROVIDERS:
-        return True
-    base = str(rt.get("base_url") or "")
-    try:
-        parsed = urlparse(base)
-        port = parsed.port
-    except ValueError:
-        return False
-    if not parsed.hostname:
-        return False
-    if parsed.hostname in ("127.0.0.1", "localhost") and port in _CLOUD_RELAY_PORTS:
-        return False
-    return is_local_endpoint(base)
+def _live_route_reads_board() -> bool:
+    """Judges the route of the running turn, so a card's provider pin and a mid-run fallback count.
+    No published route is an unknown provider: restricted."""
+    from agent.live_route import live_route
+    from hermes_cli.kanban_read_scope import route_reads_board
+    route = live_route()
+    return route is not None and route_reads_board(*route)
 
 
 def _worker_read_scope(kb, conn, tid: str) -> str:
@@ -733,7 +711,7 @@ def _worker_read_scope(kb, conn, tid: str) -> str:
     env_tid = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     if not env_tid or not _is_dispatcher_owned_worker():
         return "all"
-    if _worker_provider_local_or_trusted():
+    if _live_route_reads_board():
         return "all"
     if tid == env_tid:
         return "own"
@@ -746,6 +724,7 @@ def _worker_read_scope(kb, conn, tid: str) -> str:
 def _handle_show(args: dict, **kw) -> str:
     """Full task state: row, parents, children, comments, runs, last 50 events."""
     tid = _default_task_id(args.get("task_id"))
+    scope = "all"
     if tid:
         with _board(args.get("board")) as (kb, conn):
             scope = _worker_read_scope(kb, conn, tid)
@@ -783,11 +762,12 @@ def _handle_show(args: dict, **kw) -> str:
             "events": [_fields(e, _EVENT_FIELDS) for e in kb.list_events(conn, tid)[-50:]],
             "runs": [_fields(r, _RUN_FIELDS) for r in kb.list_runs(conn, tid)],
             # Same string build_worker_context hands the dispatcher at spawn time.
-            "worker_context": kb.build_worker_context(conn, tid)}
+            "worker_context": kb.build_worker_context(conn, tid, other_cards=scope == "all")}
         result = json.dumps(shown)
         if len(result) > DEFAULT_RESULT_SIZE_CHARS:
             # Every long field is in here twice; the context's copy is the one to shorten.
-            result = json.dumps({**shown, "worker_context": kb.build_worker_context(conn, tid, compact=True)})
+            result = json.dumps({**shown, "worker_context": kb.build_worker_context(
+                conn, tid, compact=True, other_cards=scope == "all")})
         return result
 
 

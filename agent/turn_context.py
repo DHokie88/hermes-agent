@@ -1577,6 +1577,8 @@ def build_turn_context(
         # background wake turn leaves it pending for the next turn the user is watching.
         agent._emit_pending_fallback_notice()
     _publish_runtime_main(agent)
+    from agent.live_route import publish_live_route
+    publish_live_route(agent)
     _refresh_mcp_tools_between_turns(agent)
 
     if isinstance(user_message, str):
