@@ -4903,7 +4903,9 @@ def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResul
     custom_base = (req.explicit_base_url or custom_entry.get("base_url") or "").strip()
     custom_key = _normalize_api_key(req.explicit_api_key) or _named_custom_api_key(
         custom_entry, provider, custom_base, req.model, _normalize_main_runtime(req.main_runtime).get("api_key"))
-    if custom_key == "no-key-required":
+    from agent.model_metadata import is_local_endpoint
+    # A keyless local server is the normal setup, not a misconfiguration.
+    if custom_key == "no-key-required" and not is_local_endpoint(custom_base):
         logger.warning("resolve_provider_client: named custom provider %r has no resolvable "
                        "api_key — request will be sent with placeholder no-key-required "
                        "and will 401 on auth-required endpoints", custom_entry.get("name") or provider)
