@@ -1158,7 +1158,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = _kb._host_prefix()
-        from hermes_cli.kanban_owner_recovery import apply_attempt_note, managed_run_exit_code, owner_reclaim_blocked
+        from hermes_cli.kanban_owner_recovery import apply_attempt_note, managed_run_exit_code, owner_reclaim_blocked, stamp_provider_retry
         for row in rows:
             lock = row["claim_lock"] or ""
             if not lock.startswith(host_prefix):
@@ -1178,7 +1178,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             pid = int(row["worker_pid"])
             # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
-            dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
+            dead = stamp_provider_retry(conn, row, _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board))
             apply_attempt_note(conn, row["id"], pid, dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
@@ -2079,7 +2079,7 @@ def _dispatch_lane_task(
         # owned by ``kanban.default_assignee``, not "unassigned but secretly routed".
         if not dry_run:
             with _kb.write_txn(conn):
-                _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
+                record_respawn_guard_event(conn, task_id, guard_reason)
         return False
 
     def _count_spawn(name: str) -> None:
@@ -2515,7 +2515,7 @@ from hermes_cli import kanban_db_workspace as _kbw
 # Sibling import is last too: ``kanban_db_respawn_guard`` defers its own
 # ``_kb`` import, so this binds even while ``kanban_db`` is mid-import, and it
 # keeps ``kanban_db_dispatch.check_respawn_guard`` patchable for tests.
-from hermes_cli.kanban_db_respawn_guard import check_respawn_guard
+from hermes_cli.kanban_db_respawn_guard import check_respawn_guard, record_respawn_guard_event
 # Worker spawning lives in ``kanban_db_spawn``; ``_dispatch_lane_task`` looks
 # ``_default_spawn`` up here, and callers reach the rest as ``kanban_db_dispatch.<name>``.
 from hermes_cli.kanban_db_spawn import (

@@ -10,9 +10,11 @@ keep reading/patching ``kanban_db_dispatch.check_respawn_guard``.
 
 from __future__ import annotations
 
+import math
 import re
 import sqlite3
 import time
+from datetime import UTC, datetime
 from typing import Any
 from typing import Iterator
 from typing import Optional
@@ -32,6 +34,11 @@ _RESPAWN_BLOCKER_RE = re.compile(
     r"invalid[\s_]api[\s_]key)\b",
     re.IGNORECASE,
 )
+
+# Longest wait a provider's own reset time may hold a card. Seven days: the longest quota window
+# in use is weekly, so a reset beyond it is a bad number. Past the cap the card is re-tried, and
+# a still-walled run is judged again; a manual unblock is never held.
+DEFAULT_RATE_LIMIT_RETRY_CAP_SECONDS = 7 * 24 * 3600
 
 # Within this window a completed run counts as "recent proof"; don't re-spawn.
 _RESPAWN_GUARD_SUCCESS_WINDOW = 3600  # 1 hour
@@ -118,6 +125,14 @@ def check_respawn_guard(
         # recent_success, active_pr). The failure breaker still trips after
         # failure_limit consecutive transport failures; the cooldown only spaced them.
     if latest_run is not None and latest_run["outcome"] == "rate_limited":
+        # The provider's own reset time, when the run carries a usable one, replaces the fixed
+        # cooldown. A manual unblock after the run starts the card at once.
+        until = rate_limit_hold_until(conn, task_id, latest_run)
+        if until is not None:
+            if now < until and not _lane_changed_since(conn, task_id, latest_run, row) \
+                    and not _unblocked_since(conn, task_id, latest_run["ended_at"]):
+                return "rate_limit_cooldown"
+            return None
         if rl_cooldown <= 0:
             # Cooldown disabled — respawn immediately, skipping blocker_auth so
             # the stamped rate-limit text doesn't re-trap the task.
@@ -186,6 +201,66 @@ def check_respawn_guard(
 
 
 _GUARD_TIME_COLS = {"task_runs": "ended_at", "task_events": "created_at", "task_comments": "created_at"}
+
+
+def rate_limit_hold_until(conn: sqlite3.Connection, task_id: str,
+                          run: Optional[sqlite3.Row] = None) -> Optional[int]:
+    """Epoch second until which a ``rate_limited`` run holds its card, else None.
+
+    Only a usable ``retry_until`` in the run's metadata counts (a number after the run ended);
+    None keeps the fixed rate-limit cooldown. The hold is capped at
+    ``DEFAULT_RATE_LIMIT_RETRY_CAP_SECONDS`` after the run ended."""
+    if run is None:
+        run = conn.execute(
+            "SELECT id, profile, outcome, ended_at, metadata, error FROM task_runs "
+            "WHERE task_id = ? AND ended_at IS NOT NULL "
+            "ORDER BY ended_at DESC, id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+    if run is None or run["outcome"] != "rate_limited":
+        return None
+    ended_at = _kb._to_epoch(run["ended_at"])
+    until = _kb._json_dict(run["metadata"]).get("retry_until")
+    if ended_at is None or isinstance(until, bool) or not isinstance(until, (int, float)):
+        return None
+    if not math.isfinite(until) or until <= ended_at:
+        return None
+    return int(min(until, ended_at + DEFAULT_RATE_LIMIT_RETRY_CAP_SECONDS))
+
+
+def _unblocked_since(conn: sqlite3.Connection, task_id: str, ended_at: Any) -> bool:
+    """True when an operator unblocked the card after its last run ended."""
+    since = _kb._to_epoch(ended_at)
+    if since is None:
+        return False
+    return conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'unblocked' AND created_at > ? LIMIT 1",
+        (task_id, since),
+    ).fetchone() is not None
+
+
+def record_respawn_guard_event(conn: sqlite3.Connection, task_id: str, reason: str) -> bool:
+    """Append the ``respawn_guarded`` event for a held card; False when the same hold is already
+    the newest such event (one event per distinct hold, not one per dispatcher tick).
+
+    A provider-timed rate-limit hold carries its ``until`` (epoch and ISO-8601)."""
+    payload: dict[str, Any] = {"reason": reason}
+    if reason == "rate_limit_cooldown":
+        until = rate_limit_hold_until(conn, task_id)
+        if until is not None:
+            payload["until"] = until
+            payload["until_iso"] = datetime.fromtimestamp(until, tz=UTC).isoformat()
+    last = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'respawn_guarded' "
+        "ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if reason == "rate_limit_cooldown" and last is not None and _kb._json_dict(last["payload"]) == payload:
+        return False
+    _kb._append_event(conn, task_id, "respawn_guarded", payload)
+    return True
+
+
 
 # Failing outcomes whose ``_record_task_failure`` path stamps ``last_failure_error`` together
 # with closing the run: when such a run carries no text of its own, the stamp stands in for it.

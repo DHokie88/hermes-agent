@@ -1,6 +1,8 @@
 """Read-only canonical admission fences for dispatcher reclaim paths."""
 import json
+import sqlite3
 from pathlib import Path
+from typing import Any
 import time
 import psutil
 
@@ -283,6 +285,32 @@ def owner_reclaim_blocked_after_kill(conn, task_id, *, signalled: bool) -> bool:
     means nothing here, so a "dead" reading is no proof and the plain gate applies.
     """
     return owner_reclaim_blocked(conn, task_id, crash_sweep=signalled)
+
+
+def stamp_provider_retry(conn: sqlite3.Connection, row, dead: Any) -> Any:
+    """For a rate-limited dead worker, carry the provider's own retry time from the run's
+    ``worker_result`` into the run's metadata as ``retry_until`` (epoch). The worker books
+    ``retry_after`` (whole seconds, only on a quota AuthError that named one) under its claim;
+    anything else leaves the fixed cooldown. Returns ``dead`` either way."""
+    if not dead.rate_limited:
+        return dead
+    result = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? AND kind = 'worker_result' "
+        "ORDER BY id DESC LIMIT 1",
+        (row["id"], row["current_run_id"]),
+    ).fetchone()
+    try:
+        payload = json.loads(result["payload"]) if result is not None else {}
+    except ValueError:
+        payload = {}
+    if not isinstance(payload, dict) or payload.get("claim_lock") != row["claim_lock"]:
+        return dead
+    secs = payload.get("retry_after")
+    if isinstance(secs, bool) or not isinstance(secs, int) or secs <= 0:
+        return dead
+    dead.event_payload["retry_after"] = secs
+    dead.event_payload["retry_until"] = int(time.time()) + secs
+    return dead
 
 
 def managed_run_exit_code(conn, task_id, worker_pid, claim_lock):

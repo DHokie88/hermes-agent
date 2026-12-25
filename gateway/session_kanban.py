@@ -309,8 +309,9 @@ def _run_worker_turns(agent, frame, history):
                                           **persist, **display,
                                           **({'task_id': task_id} if task_id else {}),
                                           **({'turn_author': author} if author is not None else {}))
-    from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
+    from hermes_cli.turn_exit import credential_failure_flags, credential_retry_after, turn_exit_code
     code, last_output, steer = 1, '', None
+    retry_after = None
     try:
         result = _run_task_turns(agent, frame, history, context)
         code = turn_exit_code(result, kanban_worker=True)
@@ -325,9 +326,10 @@ def _run_worker_turns(agent, frame, history):
         return result
     except Exception as exc:
         code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc))
+        retry_after = credential_retry_after(exc)
         raise
     finally:
-        _record_worker_result(context, code, last_output, steer)
+        _record_worker_result(context, code, last_output, steer, retry_after=retry_after)
 
 
 def record_start_failure(frame, exc):
@@ -336,11 +338,12 @@ def record_start_failure(frame, exc):
     context = json.loads(frame['policy'].get('kanban_json') or 'null')
     if context is None:
         return
-    from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
-    _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc)), '')
+    from hermes_cli.turn_exit import credential_failure_flags, credential_retry_after, turn_exit_code
+    _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc)), '',
+                          retry_after=credential_retry_after(exc))
 
 
-def _record_worker_result(context, code, last_output, pending_steer=None):
+def _record_worker_result(context, code, last_output, pending_steer=None, *, retry_after=None):
     _TURNS_DONE.set()
     import os
     from hermes_cli.kanban_db_connect import connect_closing
@@ -351,7 +354,8 @@ def _record_worker_result(context, code, last_output, pending_steer=None):
             # result in the immutable attempt event stream instead.
             kb._append_event(conn, context['task_id'], 'worker_result',
                 {'pid': os.getpid(), 'claim_lock': context['claim_lock'], 'exit_code': code,
-                 'last_output': last_output, **({'pending_steer': pending_steer} if pending_steer else {})},
+                 'last_output': last_output, **({'pending_steer': pending_steer} if pending_steer else {}),
+                 **({'retry_after': retry_after} if retry_after and code == kb.KANBAN_RATE_LIMIT_EXIT_CODE else {})},
                 run_id=context['run_id'])
 
 

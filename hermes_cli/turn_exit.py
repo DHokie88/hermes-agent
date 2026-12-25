@@ -3,6 +3,8 @@
 Worker identity is supplied by the caller, not inferred from a daemon's environment.
 """
 
+from typing import Optional
+
 # Provider walls do not spend a Kanban task's retry budget.
 TRANSIENT_PROVIDER_REASONS = frozenset({
     "rate_limit", "upstream_rate_limit", "billing", "overloaded", "server_error", "timeout",
@@ -55,6 +57,26 @@ def turn_exit_code(
             from hermes_cli.kanban_db import KANBAN_TERMINAL_PROVIDER_EXIT_CODE
             return KANBAN_TERMINAL_PROVIDER_EXIT_CODE
     return 1
+
+
+def credential_retry_after(exc) -> Optional[int]:
+    """Whole seconds a quota AuthError's provider named (``retry after N s``), else None.
+
+    Walks the cause chain like ``credential_failure_flags``; only a rate-limit AuthError with a
+    finite positive hint counts."""
+    from hermes_cli.auth import AuthError, is_rate_limited_auth_error
+    import math
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, AuthError):
+            secs = exc.retry_after
+            if (is_rate_limited_auth_error(exc) and isinstance(secs, (int, float))
+                    and not isinstance(secs, bool) and math.isfinite(secs) and secs > 0):
+                return math.ceil(secs)
+            return None
+        exc = exc.__cause__ or exc.__context__
+    return None
 
 
 def credential_failure_flags(exc) -> dict:
