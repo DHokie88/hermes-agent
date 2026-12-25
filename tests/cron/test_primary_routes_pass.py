@@ -394,7 +394,8 @@ def test_gateway_delivery_drain_reads_routes_fresh_per_satellite(root, monkeypat
     """The drain waits on sends between satellites, so it must not share one table across them:
     each satellite's delivery is authorized against routes read just before it."""
     from gateway import run
-    from cron import scheduler as cron_scheduler
+    from cron import delivery_queue, scheduler as cron_scheduler
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
     reads, _ = _counting(monkeypatch)
     drained: list = []
@@ -405,6 +406,13 @@ def test_gateway_delivery_drain_reads_routes_fresh_per_satellite(root, monkeypat
     class _Runner:
         _profile_adapters = {name: {} for name in SATELLITES}
         _profile_bot_platforms: dict = {}
+
+    for name in SATELLITES:  # the drain only visits a satellite with a send waiting
+        token = set_hermes_home_override(str(root / "profiles" / name))
+        try:
+            delivery_queue.enqueue(f"exec-{name}", {"id": "job"}, "hello")
+        finally:
+            reset_hermes_home_override(token)
 
     run._drain_restart_safe_cron_deliveries({"telegram": object()}, None, _Runner())
     assert len(drained) == len(SATELLITES)

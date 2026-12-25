@@ -87,6 +87,23 @@ def _path() -> Path:
     return queue_path()
 
 
+def has_open_delivery(home: Path) -> bool:
+    """Whether *home*'s queue holds a row a drain could act on: one to send, or one claimed by an
+    owner that may be gone. Unreadable counts as yes, so the drain itself meets and reports it."""
+    from hermes_cli.sqlite_util import transaction
+
+    path = queue_path(home)
+    if not path.exists():
+        return False
+    try:
+        with transaction(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0.0)) as conn:
+            return conn.execute(
+                "SELECT 1 FROM deliveries WHERE status IN ('pending','delivering') LIMIT 1"
+            ).fetchone() is not None
+    except sqlite3.Error:
+        return True
+
+
 def _initialize_schema(conn: sqlite3.Connection) -> None:
     from hermes_cli.sqlite_util import add_column_if_missing
 

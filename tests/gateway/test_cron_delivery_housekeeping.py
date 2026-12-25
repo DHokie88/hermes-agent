@@ -8,6 +8,18 @@ from cron import scheduler_preflight as sched_preflight
 import gateway.run as gateway_run
 
 
+def _queue_row(home, execution_id="exec-queued"):
+    """One pending send in *home*'s own queue, as a restart-safe worker of that profile leaves it."""
+    from cron import delivery_queue
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    token = set_hermes_home_override(str(home))
+    try:
+        delivery_queue.enqueue(execution_id, {"id": "job"}, "hello")
+    finally:
+        reset_hermes_home_override(token)
+
+
 class _OneTickStopEvent:
     def __init__(self):
         self.waited = False
@@ -51,6 +63,8 @@ def test_multiplex_housekeeping_scopes_primary_and_drains_each_profile(
     root_home = tmp_path / "root"
     secondary_home = tmp_path / "secondary"
     calls = []
+    _queue_row(root_home)
+    _queue_row(secondary_home)
 
     monkeypatch.setattr(gateway_run, "get_hermes_home", lambda: root_home)
 
@@ -105,6 +119,9 @@ def test_multiplex_housekeeping_uses_primary_routes_for_credentialless_satellite
     )
     calls = []
     routed = object()
+    monkeypatch.setattr(gateway_run, "get_hermes_home", lambda: tmp_path / "root")
+    _queue_row(tmp_path / "root")
+    _queue_row(secondary_home)
 
     monkeypatch.setattr(
         gateway_run,
@@ -298,6 +315,7 @@ def test_drain_lends_routed_platform_to_profile_with_own_bot_on_another_platform
                              _profile_adapters={"sat": {Platform.SLACK: own_slack}},
                              _profile_bot_platforms={"sat": {Platform.SLACK}})
     drained = []
+    _queue_row(sat_home)
     monkeypatch.setattr(gateway_run, "_handoff_watch_scopes", lambda _r: [("sat", sat_home)])
     monkeypatch.setattr(scheduler, "drain_delivery_queue", lambda adapters, _loop: drained.append(adapters))
 
@@ -306,3 +324,41 @@ def test_drain_lends_routed_platform_to_profile_with_own_bot_on_another_platform
     assert len(drained) == 1 and isinstance(drained[0], SharedRouteAdapters)
     assert drained[0].get(Platform.DISCORD, {"chat_id": "C1"}) is primary
     assert drained[0].get(Platform.SLACK) is own_slack
+
+
+def test_drain_binds_only_the_profiles_with_something_queued(tmp_path, monkeypatch):
+    """A profile with nothing to send is left alone on every tick: binding it and reading the
+    primary's routes for adapters no send uses held up the gateway once a minute. A claimed row
+    (its owner may be gone) and a queue that cannot be read still go to the drain."""
+    from cron import delivery_queue
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    homes = {name: tmp_path / name for name in ("never", "finished", "queued", "claimed", "broken")}
+    for name in ("finished", "queued", "claimed"):
+        _queue_row(homes[name], f"exec-{name}")
+    for name, act in (("finished", lambda: delivery_queue.drain(lambda *_: None)),
+                      ("claimed", delivery_queue.claim_next)):
+        token = set_hermes_home_override(str(homes[name]))
+        try:
+            act()
+        finally:
+            reset_hermes_home_override(token)
+    (homes["broken"] / "cron").mkdir(parents=True)
+    (homes["broken"] / "cron" / "deliveries.db").write_bytes(b"not a database" * 100)
+
+    bound = []
+
+    @contextmanager
+    def fake_scope(home):
+        bound.append(home.name)
+        yield
+
+    monkeypatch.setattr(gateway_run, "_profile_runtime_scope", fake_scope)
+    monkeypatch.setattr(gateway_run, "_handoff_watch_scopes", lambda _r: list(homes.items()))
+    monkeypatch.setattr(sched_preflight, "cron_delivery_adapters", lambda own, owned, primary: own)
+    monkeypatch.setattr(scheduler, "drain_delivery_queue", lambda adapters, _loop: None)
+    runner = SimpleNamespace(_profile_adapters={name: {} for name in homes})
+
+    gateway_run._drain_restart_safe_cron_deliveries({}, object(), runner)
+
+    assert bound == ["queued", "claimed", "broken"]

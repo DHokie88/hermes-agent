@@ -4072,10 +4072,10 @@ def _housekeeping_checkpoint_prune() -> None:
 
 
 def _drain_restart_safe_cron_deliveries(adapters, loop, runner=None) -> None:
-    """Drain each profile's worker queue through its own bots or, on platforms it doesn't own,
-    through the primary's routed native bots or the shared Relay."""
+    """Drain each profile's queue through its own bots, else the primary's routed bots or Relay. A profile
+    with nothing queued is skipped unbound: binding it and reading its routes held up every tick."""
     from cron import scheduler as cron_scheduler
-    from cron import scheduler_preflight as sched_preflight
+    from cron import delivery_queue, scheduler_preflight as sched_preflight
 
     if runner is None:
         if adapters is not None:
@@ -4084,7 +4084,7 @@ def _drain_restart_safe_cron_deliveries(adapters, loop, runner=None) -> None:
     for profile_name, profile_home in _handoff_watch_scopes(runner):
         profile_adapters = (adapters if profile_name is None
                             else getattr(runner, "_profile_adapters", {}).get(profile_name))
-        if profile_adapters is None:
+        if profile_adapters is None or not delivery_queue.has_open_delivery(profile_home or get_hermes_home()):
             continue
         with _profile_runtime_scope(profile_home or get_hermes_home()):
             if profile_name is not None:
