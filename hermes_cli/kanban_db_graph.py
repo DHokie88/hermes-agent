@@ -216,7 +216,11 @@ def _insert_decomposed_child(
         ),
     )
     _append_event(
-        conn, new_id, "created", {"by": author or "decomposer", "from_decompose_of": root_id},
+        conn, new_id, "created", {
+            "by": author or "decomposer", "from_decompose_of": root_id,
+            # The respawn guard reads the lane a run was claimed on from here.
+            "model_override": root_row["model_override"], "provider_override": root_row["provider_override"],
+        },
     )
     inherit_creator_origin(conn, new_id, root_id, created_at=now)
     return new_id

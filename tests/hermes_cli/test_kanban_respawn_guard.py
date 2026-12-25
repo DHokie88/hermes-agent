@@ -16,6 +16,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_db_graph as kbg
 
 
 @pytest.fixture
@@ -149,6 +150,24 @@ def test_rate_limit_cooldown_belongs_to_the_lane_that_hit_the_wall(kanban_home, 
         if change in ("same_model_again", "there_and_back"):
             kb.set_model_override(conn, tid, "m1", "p1")
         assert kbd.check_respawn_guard(conn, tid) == expected
+
+
+def test_a_decomposed_child_moved_to_another_model_starts(kanban_home, monkeypatch):
+    """Decompose writes its own ``created`` event: it must record the inherited lane too."""
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
+    with kbc.connect() as conn:
+        root = kb.create_task(conn, title="root", triage=True, model_override="m1", provider_override="p1")
+        [tid] = kbg.decompose_triage_task(conn, root, root_assignee="a",
+                                          children=[{"title": "child", "assignee": "a"}])
+        kb.claim_task(conn, tid)
+        conn.execute("UPDATE task_runs SET outcome='rate_limited', status='rate_limited', ended_at=? "
+                     "WHERE task_id=?", (int(time.time()), tid))
+        conn.execute("UPDATE tasks SET status='ready', current_run_id=NULL, claim_lock=NULL, claim_expires=NULL "
+                     "WHERE id=?", (tid,))
+        conn.commit()
+        assert kbd.check_respawn_guard(conn, tid) == "rate_limit_cooldown"
+        kb.set_model_override(conn, tid, "m2", "p2")
+        assert kbd.check_respawn_guard(conn, tid) is None
 
 
 def test_describe_suppression_names_a_busy_profile():
