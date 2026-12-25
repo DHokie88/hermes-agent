@@ -1,7 +1,7 @@
 """A picture never goes to a main-chain fallback that is not known to take images."""
-import pytest
+import importlib
 
-from agent import auxiliary_client as ac
+import pytest
 
 TEXT = {"provider": "text-relay", "model": "text-model"}
 UNKNOWN = {"provider": "unknown-relay", "model": "unknown-model"}
@@ -10,6 +10,10 @@ SEES = {"provider": "vision-relay", "model": "vision-model"}
 
 @pytest.fixture
 def pick(monkeypatch):
+    # import_module reads sys.modules; other test files reload these modules, and then the attribute on the
+    # package (what a dotted monkeypatch path or "from agent import" finds) is another copy.
+    ac = importlib.import_module("agent.auxiliary_client")
+    config = importlib.import_module("hermes_cli.config")
     ac._reset_aux_unhealthy_cache()
     resolved = []
 
@@ -18,7 +22,7 @@ def pick(monkeypatch):
             "text-relay": {"base_url": "http://127.0.0.1:9/v1", "models": {"text-model": {"supports_vision": False}}},
             "unknown-relay": {"base_url": "http://127.0.0.1:9/v1", "models": {"unknown-model": {}}},
             "vision-relay": {"base_url": "http://127.0.0.1:9/v1", "models": {"vision-model": {"supports_vision": True}}}}}
-        monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda *a, **k: cfg)
+        monkeypatch.setattr(config, "load_config_readonly", lambda *a, **k: cfg)
 
         def _resolve(entry):
             resolved.append(entry["model"])
