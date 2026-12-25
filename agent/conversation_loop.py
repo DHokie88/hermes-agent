@@ -46,7 +46,9 @@ from agent.turn_scripted_prelude import Prelude, play_prelude
 # skewed phase mid-turn.
 from agent.turn_api_call import handle_api_interrupt, nous_rate_limit_guard, perform_api_call, stop_thinking_spinner
 from agent.turn_api_error import handle_api_error
-from agent.turn_api_request import RequestDeferred, build_api_request, handle_refused_api_attempt
+from agent.turn_api_request import (
+    RequestDeferred, build_api_request, handle_refused_api_attempt, rearm_worker_for_prepared_pass,
+)
 from agent.turn_failure_copy import failed_turn_notice, site_copy
 from agent.turn_final_response import finish_text_response
 from agent.turn_finalizer import finalize_turn
@@ -1527,6 +1529,8 @@ class _LoopState:
     api_duration: Any = None
     assistant_message: Any = None
     _iteration_budget_charged: bool = False
+    # The attempt was refused unsent; the next preflight waits for the running prepared summary.
+    _restart_for_prepared_pass: bool = False
 
 
 # _LoopState fields seeded from TurnContext (same name minus the leading underscore).
@@ -1588,6 +1592,8 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
             if _rc.action == "break":
                 return None
         except (RequestBlocked, SdkMiddlewareError, RequestDeferred) as refusal:
+            if isinstance(refusal, RequestDeferred) and rearm_worker_for_prepared_pass(agent, s):
+                return None
             return handle_refused_api_attempt(agent, s, refusal)
         except InterruptedError:
             if _run_phase(handle_api_interrupt, agent, s).action == "break":
@@ -1764,6 +1770,9 @@ def _run_conversation_turn(
         early_result = _run_api_retry_loop(agent, s)
         if early_result is not None:
             return early_result
+        if s._restart_for_prepared_pass:
+            s._restart_for_prepared_pass = False
+            continue
 
         _rs = _run_phase(apply_retry_restarts, agent, s)
         if _rs.action == "break":

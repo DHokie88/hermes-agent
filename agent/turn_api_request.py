@@ -306,6 +306,24 @@ def refund_unsent_api_attempt(agent: Any, state: Any) -> None:
     state._iteration_budget_charged = False
 
 
+def rearm_worker_for_prepared_pass(agent: Any, state: Any) -> bool:
+    """Whether a refused unsent request goes round the loop again instead of ending the turn.
+    A kanban worker has no user who retries: the soft ``compression_deferred`` result ends its
+    process and fails the run. Only when the worker's own prepared pass caused the deferral (never a
+    lock held elsewhere), the next preflight waits for that pass and compresses."""
+    if agent.platform != "kanban" or not has_deferred_prepared_guard(agent):
+        return False
+    refund_unsent_api_attempt(agent, state)
+    agent._persist_session(state.messages, state.conversation_history)
+    agent._deferred_prepared_pass = None
+    agent._wait_for_prepared_pass = state._restart_for_prepared_pass = True
+    logger.info(
+        "request no longer fits while the prepared compaction runs: waiting for it (session=%s)",
+        agent.session_id or "none",
+    )
+    return True
+
+
 def handle_refused_api_attempt(agent: Any, state: Any, exc: BaseException) -> dict[str, Any] | None:
     """Withhold the first blocked user prompt, refund the unsent attempt, and end the turn.
     A policy veto is a completed turn; a crashed plugin wrapper is a failed one; a deferred

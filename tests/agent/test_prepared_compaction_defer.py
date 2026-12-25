@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from agent import prepared_compaction as pc
 from agent.context_compressor import COMPRESSED_SUMMARY_METADATA_KEY, ContextCompressor
 from agent.model_metadata import estimate_messages_tokens_rough
@@ -701,3 +703,69 @@ def test_output_cap_is_reused_only_for_the_settings_it_was_sent_with(tmp_path, m
     finally:
         release.set()
         thread.join(timeout=5.0)
+
+
+def _run_refused_turn(tmp_path, monkeypatch, *, platform: str, refuse_attempt: int = 1):
+    """One turn whose request stops fitting on ``refuse_attempt`` while the prepared pass runs."""
+    base_msgs = _messages(24)
+    threshold = int(estimate_messages_tokens_rough(base_msgs) * 1.08)
+    context_length = threshold * 3
+    agent, cc = _new_real_agent(
+        tmp_path, monkeypatch, context_length=context_length, threshold_tokens=threshold, max_tokens=1024,
+    )
+    agent.platform = platform
+    res0, allow_finish, summaries = _seed_running_worker(agent, cc, base_msgs, prompt_tokens=threshold + 200)
+    builds, sent = 0, []
+
+    def _grow(payload, **_kw):
+        nonlocal builds
+        builds += 1
+        mutated = dict(payload)
+        if builds == refuse_attempt:
+            mutated["extra_body"] = {"max_tokens": context_length}
+        return SimpleNamespace(payload=mutated, original_payload=payload, trace=[])
+
+    def _provider(**kwargs):
+        sent.append(any("REAL-PREPARED-SUMMARY" in str(m.get("content", "")) for m in kwargs["messages"]))
+        if len(sent) < refuse_attempt:
+            raise ConnectionError("transient network hiccup")
+        return _loop_response(prompt_tokens=2000, content="worker-done")
+
+    waited_for = PreparedCompaction._await
+
+    def _release_then_wait(self, *args, **kwargs):
+        allow_finish.set()
+        return waited_for(self, *args, **kwargs)
+
+    agent.client.chat.completions.create.side_effect = _provider
+    try:
+        with (
+            patch("hermes_cli.middleware.apply_llm_request_middleware", side_effect=_grow),
+            patch.object(PreparedCompaction, "_await", _release_then_wait),
+            patch("agent.conversation_loop.time.sleep"),
+        ):
+            res = _run_turn(agent, "turn 1 " + ("payload " * 1200), res0["messages"])
+    finally:
+        allow_finish.set()
+        wait_until(lambda: cc.prepared_compaction._pending is None, what="prepared worker cleanup")
+    return agent, res, sent, summaries
+
+
+@pytest.mark.parametrize("refuse_attempt", [1, 2])
+def test_kanban_worker_waits_for_its_own_pass_and_goes_on(tmp_path, monkeypatch, refuse_attempt):
+    """Nobody retries a worker's turn, so a refused request waits for the summary and is sent with it."""
+    agent, res, sent, summaries = _run_refused_turn(
+        tmp_path, monkeypatch, platform="kanban", refuse_attempt=refuse_attempt,
+    )
+    assert not res.get("compression_deferred"), "the worker's run ended on its own background summary"
+    assert res["completed"] and res["final_response"] == "worker-done"
+    assert sent == [False] * (refuse_attempt - 1) + [True]
+    assert summaries == [True], "the running pass was reused, not written again"
+    assert res["api_calls"] == refuse_attempt
+    assert agent._wait_for_prepared_pass is False
+
+
+def test_interactive_chat_still_ends_the_turn_softly(tmp_path, monkeypatch):
+    _agent, res, sent, _summaries = _run_refused_turn(tmp_path, monkeypatch, platform="cli")
+    assert res["compression_deferred"] and not res["failed"]
+    assert sent == []

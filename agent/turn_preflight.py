@@ -87,6 +87,9 @@ def run_preflight_compression(
         )
 
     agent._deferred_prepared_pass = None
+    # One-shot: the previous request was refused because it no longer fits beside the running pass.
+    _wait_for_pass = getattr(agent, "_wait_for_prepared_pass", False) is True
+    agent._wait_for_prepared_pass = False
     _eligible = (
         agent.compression_enabled
         and len(v.messages) > 1
@@ -110,9 +113,9 @@ def run_preflight_compression(
             if provider_overflow_preflight and accepts_keyword_argument(compressor.should_compress, "ignore_cooldown")
             else compressor.should_compress(request_pressure_tokens)
         )
-        and not defer_for_running_prepared(
+        and (_wait_for_pass or not defer_for_running_prepared(
             agent, v.messages, request_pressure_tokens, provider_overflow=provider_overflow_preflight
-        )
+        ))
     ):
         # Managed local runtime: grow the context window before compressing (last
         # resort). Only for a llamacpp provider at the supervised base_url.
