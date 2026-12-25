@@ -321,7 +321,7 @@ def test_scrub_never_touches_providers_base_url_alias(hermes_home):
 # own first credential arrived with provider_primary=None and the grouping
 # fell back to the first non-advanced key var — which, for a profile-shared
 # credential contributed by peer providers (DASHSCOPE_API_KEY is index >= 1
-# of alibaba-coding-plan-cn), could be a FOREIGN tier's key.
+# of alibaba-coding-plan), could be a FOREIGN tier's key.
 
 
 def test_get_api_env_passes_provider_primary_through(hermes_home):
@@ -330,15 +330,15 @@ def test_get_api_env_passes_provider_primary_through(hermes_home):
     assert resp.status_code == 200, resp.text
     env = resp.json()
 
-    # The CN Coding Plan card: its own key is its primary; the shared
+    # The Coding Plan card: its own key is its primary; the shared
     # DASHSCOPE_API_KEY alias joins the card marked primary=False.
-    assert env["ALIBABA_CODING_PLAN_CN_API_KEY"]["provider_primary"] is True
+    assert env["ALIBABA_CODING_PLAN_API_KEY"]["provider_primary"] is True
     dashscope = env["DASHSCOPE_API_KEY"]["provider_profiles"]
-    cn_profile = next(
-        p for p in dashscope if p["provider"] == "alibaba-coding-plan-cn"
+    plan_profile = next(
+        p for p in dashscope if p["provider"] == "alibaba-coding-plan"
     )
-    assert cn_profile["primary"] is False, (
-        "DASHSCOPE_API_KEY is a fallback alias for alibaba-coding-plan-cn; "
+    assert plan_profile["primary"] is False, (
+        "DASHSCOPE_API_KEY is a fallback alias for alibaba-coding-plan; "
         "marking it primary would re-point the card's main field away from "
-        "ALIBABA_CODING_PLAN_CN_API_KEY"
+        "ALIBABA_CODING_PLAN_API_KEY"
     )

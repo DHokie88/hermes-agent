@@ -105,6 +105,8 @@ def test_shared_api_key_preserves_each_provider_profile():
     profiles = data["DASHSCOPE_API_KEY"]["provider_profiles"]
     by_provider = {profile["provider"]: profile for profile in profiles}
 
-    assert {"alibaba", "alibaba-cn"} <= by_provider.keys()
+    assert {"alibaba", "alibaba-coding-plan"} <= by_provider.keys()
     assert by_provider["alibaba"]["primary"] is True
-    assert by_provider["alibaba-cn"]["primary"] is True
+    assert by_provider["alibaba-coding-plan"]["primary"] is False
+    # The shared key is the international credential, so no mainland card offers it.
+    assert not {"alibaba-cn", "alibaba-coding-plan-cn"} & by_provider.keys()

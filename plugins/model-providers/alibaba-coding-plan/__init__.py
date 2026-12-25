@@ -1,8 +1,7 @@
 """Alibaba Cloud Coding Plan provider profiles (intl + CN): a dedicated endpoint
 and key tier separate from ``alibaba``. Names match models.dev catalog keys.
 
-The CN profile checks its own key first and keeps the shared vars as ordered
-fallbacks so existing CN users configured with the shared key keep working.
+The CN profile reads only its own key: the shared keys are the international credential.
 """
 
 from typing import Any

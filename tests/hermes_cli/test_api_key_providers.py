@@ -927,8 +927,20 @@ class TestRuntimeAlibabaRegionalAndTokenPlan:
     resolve on the shared execution path (resolve_runtime_provider), not just
     in the profile registry — provider, key, api mode, and base URL."""
 
-    def test_runtime_alibaba_cn(self, monkeypatch):
+    @pytest.mark.parametrize("provider", ["alibaba-cn", "alibaba-coding-plan-cn"])
+    def test_mainland_endpoint_never_gets_the_shared_key(self, monkeypatch, provider):
+        """The shared keys are the international credential; a mainland endpoint needs its own."""
+        for name in ("DASHSCOPE_CN_API_KEY", "ALIBABA_CODING_PLAN_CN_API_KEY"):
+            monkeypatch.delenv(name, raising=False)
         monkeypatch.setenv("DASHSCOPE_API_KEY", "ds-key")
+        monkeypatch.setenv("ALIBABA_CODING_PLAN_API_KEY", "acp-key")
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+        with pytest.raises(AuthError) as exc:
+            resolve_runtime_provider(requested=provider)
+        assert exc.value.code == "missing_api_key"
+
+    def test_runtime_alibaba_cn(self, monkeypatch):
+        monkeypatch.setenv("DASHSCOPE_CN_API_KEY", "ds-key")
         from hermes_cli.runtime_provider import resolve_runtime_provider
         result = resolve_runtime_provider(requested="alibaba-cn")
         assert result["provider"] == "alibaba-cn"
@@ -937,7 +949,7 @@ class TestRuntimeAlibabaRegionalAndTokenPlan:
         assert result["base_url"] == "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
     def test_runtime_alibaba_coding_plan_cn(self, monkeypatch):
-        monkeypatch.setenv("ALIBABA_CODING_PLAN_API_KEY", "acp-key")
+        monkeypatch.setenv("ALIBABA_CODING_PLAN_CN_API_KEY", "acp-key")
         monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
         from hermes_cli.runtime_provider import resolve_runtime_provider
         result = resolve_runtime_provider(requested="alibaba-coding-plan-cn")

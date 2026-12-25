@@ -1,10 +1,8 @@
 """alibaba-coding-plan and alibaba-coding-plan-cn must not both appear in the
 /model picker off a single shared key (#101122).
 
-The CN profile now has its own ALIBABA_CODING_PLAN_CN_API_KEY (checked first),
-keeping the shared ALIBABA_CODING_PLAN_API_KEY / DASHSCOPE_API_KEY as ordered
-fallbacks so existing CN users are not broken.  The picker hides a ``-cn`` row
-whose only lit vars are shared with a lit non-CN sibling row.
+The CN profile reads only its own ALIBABA_CODING_PLAN_CN_API_KEY, so a shared
+international key never lights the CN row.
 """
 
 import os
