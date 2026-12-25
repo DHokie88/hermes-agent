@@ -689,10 +689,74 @@ def inject_new_comments_from_env(agent: Any) -> bool:
 
 # --- Handlers ---
 
+_READ_TRUSTED_PROVIDERS = frozenset({"openai-codex", "anthropic"})
+# Loopback relay ports that front cloud services: loopback, but not local.
+_CLOUD_RELAY_PORTS = frozenset(range(18083, 18087))
+_READ_REFUSAL = (
+    "refused: this worker runs on a cloud provider (not local, openai-codex or anthropic), so it "
+    "may read only its own card and the results of its direct parents. {tid} is neither. Ask the "
+    "orchestrator to put the text you need in your own card.")
+
+
+def _worker_provider_local_or_trusted() -> bool:
+    """True when this worker's real runtime provider is openai-codex, anthropic or a local endpoint.
+    Unknown, unresolvable or cloud providers return False (restricted); the check fails closed."""
+    from urllib.parse import urlparse
+    try:
+        from agent.model_metadata import is_local_endpoint
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+        rt = resolve_runtime_provider()
+    except Exception:  # health: allow BLE001 -- unknown provider must fail closed to restricted
+        return False
+    provider = str(rt.get("provider") or "").strip().lower()
+    if not provider:
+        return False
+    if provider in _READ_TRUSTED_PROVIDERS:
+        return True
+    base = str(rt.get("base_url") or "")
+    try:
+        parsed = urlparse(base)
+        port = parsed.port
+    except ValueError:
+        return False
+    if not parsed.hostname:
+        return False
+    if parsed.hostname in ("127.0.0.1", "localhost") and port in _CLOUD_RELAY_PORTS:
+        return False
+    return is_local_endpoint(base)
+
+
+def _worker_read_scope(kb, conn, tid: str) -> str:
+    """'all' for chats, delegated children, and workers on local/codex/anthropic providers.
+    Restricted cloud workers get 'own' (their card), 'parent' (a direct parent: summary only)
+    or 'none' (refused)."""
+    env_tid = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    if not env_tid or not _is_dispatcher_owned_worker():
+        return "all"
+    if _worker_provider_local_or_trusted():
+        return "all"
+    if tid == env_tid:
+        return "own"
+    if tid in kb.parent_ids(conn, env_tid):
+        return "parent"
+    return "none"
+
+
 @_kanban_handler("kanban_show")
 def _handle_show(args: dict, **kw) -> str:
     """Full task state: row, parents, children, comments, runs, last 50 events."""
     tid = _default_task_id(args.get("task_id"))
+    if tid:
+        with _board(args.get("board")) as (kb, conn):
+            scope = _worker_read_scope(kb, conn, tid)
+            if scope == "none":
+                return tool_error(_READ_REFUSAL.format(tid=tid))
+            if scope == "parent":
+                task = _existing_task(kb, conn, tid)
+                return json.dumps({
+                    "task": _fields(task, _TASK_FIELDS),
+                    "latest_summary": kb.latest_summary(conn, tid),
+                    "restricted": "direct parent: summary only"})
     if not tid:
         # No dispatcher task in scope and no explicit id: the caller asked "what
         # should I be looking at". A chat profile cannot set HERMES_KANBAN_TASK,
@@ -1107,6 +1171,8 @@ def _handle_attachments(args: dict, **kw) -> str:
     """List a task's attachments (read-only; no ownership restriction)."""
     tid = _require_task_id(args)
     with _board(args.get("board")) as (kb, conn):
+        if _worker_read_scope(kb, conn, tid) not in ("all", "own"):
+            return tool_error(_READ_REFUSAL.format(tid=tid))
         _existing_task(kb, conn, tid)
         return json.dumps({
             "ok": True, "task_id": tid,
