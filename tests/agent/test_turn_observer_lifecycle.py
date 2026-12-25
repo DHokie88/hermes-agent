@@ -24,6 +24,7 @@ def _agent():
         _response_was_previewed=False, _skill_nudge_interval=0, _iters_since_skill=0,
         _last_turn_usage=None, _current_streamed_assistant_text="", _turn_origin=None,
         log_prefix="[test]", session_cost_status="unknown", session_cost_source="test",
+        _model_takes_images=lambda: False,
     )
     for token_key in (
         "session_input_tokens", "session_output_tokens", "session_cache_read_tokens",
@@ -114,7 +115,7 @@ def test_observed_turn_has_one_correlated_end_across_exit_paths(exit_kind, obser
 
 @pytest.mark.parametrize("persist_disabled", [False, True])
 def test_unobserved_exit_does_not_emit_end_or_mask_failure(persist_disabled):
-    agent = SimpleNamespace(_persist_disabled=persist_disabled)
+    agent = SimpleNamespace(_persist_disabled=persist_disabled, _model_takes_images=lambda: False)
     with (
         patch("agent.conversation_loop._run_conversation_turn", side_effect=ValueError("original")),
         patch("hermes_cli.lifecycle.invoke_hook") as hook,

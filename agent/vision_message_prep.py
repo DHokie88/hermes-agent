@@ -72,6 +72,7 @@ class VisionMessagePrepMixin:
     """Vision probes + image-part fallbacks for outgoing messages (see module docstring)."""
 
     _anthropic_image_fallback_cache: dict[str, str]
+    _image_rejecting_models: set[tuple[str, str]]
 
     # Per-agent route-scoped cache of shrunk inline image data URLs (populated on 413/400 recovery).
     _shrunk_image_cache: Optional[Any] = None
@@ -178,7 +179,7 @@ class VisionMessagePrepMixin:
 
     def _model_takes_images(self) -> bool:
         """True if image parts reach the active model: it has vision and has not rejected images."""
-        return _provider_model_key(self) not in getattr(self, "_image_rejecting_models", ()) and self._model_supports_vision()
+        return _provider_model_key(self) not in self._image_rejecting_models and self._model_supports_vision()
 
     def _provider_supports_vision_tool_messages(self) -> bool:
         """True if the active provider accepts list-type tool content (some, e.g. Xiaomi MiMo, take
