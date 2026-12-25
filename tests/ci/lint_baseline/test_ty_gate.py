@@ -144,6 +144,10 @@ def test_local_gate_includes_advisory_test_diagnostics_on_both_sides(tmp_path, m
     _isolate_ty_config(tmp_path, monkeypatch)
     monkeypatch.setenv("UV_OFFLINE", "1")
     repo, _ = _init_repo(tmp_path)
+    try:
+        lint_baseline.resolve_ty(lint_baseline.pinned_ty_version(repo))
+    except RuntimeError as exc:
+        pytest.skip(str(exc))
     (repo / "tests").mkdir()
     (repo / "tests/helper.py").write_text("BAD: int = 'bad'\n", encoding="utf-8")
     _git(repo, "add", "tests")
