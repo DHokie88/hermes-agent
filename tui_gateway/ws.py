@@ -189,8 +189,30 @@ _TOKEN_COALESCE_S = 0.033
 # starlette stays optional at import time; fall back to a generic sentinel.
 try:
     from starlette.websockets import WebSocketDisconnect as _WebSocketDisconnect
+    from starlette.websockets import WebSocketDisconnected as _WebSocketDisconnected
+    from starlette.websockets import WebSocketState as _WebSocketState
 except ImportError:  # pragma: no cover - starlette is a required install path
     _WebSocketDisconnect = Exception  # type: ignore[assignment]
+
+    class _WebSocketDisconnected(Exception):  # type: ignore[no-redef] # never raised without starlette
+        pass
+
+    _WebSocketState = None  # type: ignore[assignment]
+
+
+def _peer_has_left(ws: Any, transport: WSTransport | None, exc: BaseException) -> bool:
+    """True when a receive failed because the peer already went away, not because the socket was misused.
+
+    After a send has seen the peer leave, starlette's next ``receive_text()`` raises
+    ``WebSocketDisconnected`` (a ``RuntimeError``) saying 'Need to call "accept" first': a failed send
+    moves only ``application_state``, and ``client_state`` stays CONNECTED. The same exception comes from
+    a socket never accepted or closed by us, so the transport's record of the failed send decides.
+    ``client_state`` DISCONNECTED (the peer's disconnect message was already read) means it left too.
+    """
+    if not isinstance(exc, _WebSocketDisconnected) or _WebSocketState is None:
+        return False
+    return ((transport is not None and transport.peer_gone)
+            or getattr(ws, "client_state", None) == _WebSocketState.DISCONNECTED)
 
 
 class WSTransport:
@@ -237,6 +259,7 @@ class WSTransport:
         # One socket close per transport: the send-deadline path and abort() both reach for a 1011,
         # and under load both fire — latched on the loop thread so the peer gets a single close frame.
         self._close_scheduled = False
+        self.peer_gone = False  # a send saw the peer leave (not: we closed the socket, or it stalled)
 
     def _on_loop(self) -> bool:
         try:
@@ -376,6 +399,7 @@ class WSTransport:
                 except Exception as exc:
                     # Latch while holding the writer lock so queued batches observe the failure first.
                     self._closed = True
+                    self.peer_gone = isinstance(exc, _WebSocketDisconnect)
                     _log.warning("ws send failed peer=%s error_type=%s error=%s", self._peer, type(exc).__name__, exc)
                     return
 
@@ -963,6 +987,29 @@ class _WSDispatchLanes:
                 _log.error("ws control dispatcher failed peer=%s", self.peer, exc_info=failure)
 
 
+async def _read_next_frame(ws: Any, lanes: _WSDispatchLanes, peer: str) -> tuple[str, float] | None:
+    """One read-loop step: return ``(raw, received_at)``, or ``None`` when the loop must end (the reason
+    is recorded on *lanes*). A client that left is a quiet end; any other receive failure is an error.
+    """
+    try:
+        raw = await lanes.unless_failed(ws.receive_text())
+        received_at = time.monotonic()
+        _note_dashboard_client_activity()
+        return raw, received_at
+    except _SendFailed:
+        raise
+    except _WebSocketDisconnect as exc:
+        lanes.disconnect_reason = f"client_disconnect(code={getattr(exc, 'code', None)},reason={getattr(exc, 'reason', None)})"
+        return None
+    except Exception as exc:  # health: allow BLE001 -- read-loop boundary: logs the traceback (_log.exception), a name ruff does not treat as a logger
+        if _peer_has_left(ws, lanes.transport, exc):
+            lanes.disconnect_reason = "client_left"
+            return None
+        lanes.disconnect_reason = "receive_failed"
+        _log.exception("ws receive failed peer=%s", peer)
+        return None
+
+
 async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: str | None = None,
                     operator: bool = False) -> None:
     """Run one WebSocket session. Wire-compatible with ``tui_gateway.entry``. *auth_identity* is the server-minted
@@ -1033,19 +1080,10 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
 
         lanes.start()
         while True:
-            try:
-                raw = await lanes.unless_failed(ws.receive_text())
-                received_at = time.monotonic()
-                _note_dashboard_client_activity()
-            except _SendFailed:
-                raise
-            except _WebSocketDisconnect as exc:
-                lanes.disconnect_reason = f"client_disconnect(code={getattr(exc, 'code', None)},reason={getattr(exc, 'reason', None)})"
+            step = await _read_next_frame(ws, lanes, peer)
+            if step is None:
                 break
-            except Exception:
-                lanes.disconnect_reason = "receive_failed"
-                _log.exception("ws receive failed peer=%s", peer)
-                break
+            raw, received_at = step
             line = raw.strip()
             if not line:
                 continue

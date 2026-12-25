@@ -1,0 +1,103 @@
+"""A client that simply left must end the read loop quietly, not log an ERROR traceback.
+
+Once a send has noticed the peer is gone, starlette's next ``receive_text()`` raises
+``WebSocketDisconnected`` (a ``RuntimeError``), not ``WebSocketDisconnect``. The socket is a real
+starlette ``WebSocket`` over a scripted ASGI channel, because which of its two state fields a failed
+send moves is what decides the classification.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from types import SimpleNamespace
+
+import pytest
+from starlette.websockets import WebSocket
+
+from tui_gateway import server
+from tui_gateway import ws as ws_mod
+
+_SCOPE = {"type": "websocket", "path": "/api/ws", "headers": [], "query_string": b""}
+
+
+class _NeverAccepted(WebSocket):
+    """Skips the handshake. ``send_text`` is stubbed so the ready frame lets the read loop start;
+    ``receive_text`` is starlette's own."""
+
+    async def accept(self, subprotocol=None, headers=None):
+        pass
+
+    async def send_text(self, data):
+        pass
+
+
+def _run(monkeypatch, caplog, on_read, *, socket=WebSocket, peer_gone_after=None):
+    """Drive ``handle_ws``; return (receive ERRORs, all ERRORs, close line, sessions torn down).
+
+    *on_read* runs inside the client's first frame; the blank frame it then delivers is skipped, so
+    the next ``receive_text()`` meets whatever state the socket was left in.
+    """
+    torn_down, transports, sends = [], [], []
+    monkeypatch.setattr(server, "_close_sessions_for_transport",
+                        lambda transport, **_k: torn_down.append(transport) or (0, 0))
+    monkeypatch.setattr(server, "_release_wake_for_transport", lambda *_a: None)
+    real = ws_mod.WSTransport
+    monkeypatch.setattr(ws_mod, "WSTransport",
+                        lambda *a, **k: transports.append(real(*a, **k)) or transports[-1])
+    inbound = [{"type": "websocket.connect"}]
+
+    async def main():
+        async def receive():
+            if inbound:
+                return inbound.pop()
+            await on_read(ws, transports[-1])
+            return {"type": "websocket.receive", "text": "\n"}
+
+        async def send(_message):
+            sends.append(1)
+            if peer_gone_after is not None and len(sends) > peer_gone_after:
+                raise OSError("peer gone")  # what uvicorn raises once the client is gone
+
+        ws = socket({**_SCOPE, "app": SimpleNamespace(state=SimpleNamespace())}, receive, send)
+        await asyncio.wait_for(ws_mod.handle_ws(ws), 5)
+
+    caplog.set_level(logging.INFO, logger=ws_mod._log.name)
+    asyncio.run(main())
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    closed = [r.getMessage() for r in caplog.records if r.getMessage().startswith("ws closed")]
+    return [e for e in errors if e.startswith("ws receive failed")], errors, closed[-1], torn_down == transports
+
+
+async def _push_event(_ws, transport):
+    await transport.write_async({"jsonrpc": "2.0", "method": "event", "params": {"type": "status.update"}})
+
+
+def test_client_that_left_ends_the_loop_without_an_error(monkeypatch, caplog):
+    # Accept and the ready frame go out; the next send finds the peer gone.
+    _, errors, closed, torn_down = _run(monkeypatch, caplog, _push_event, peer_gone_after=2)
+
+    assert errors == []
+    assert "reason=client_left" in closed
+    assert torn_down
+
+
+async def _close_ourselves(ws, _transport):
+    await ws.close()
+
+
+async def _boom(_ws, _transport):
+    raise RuntimeError("boom")
+
+
+@pytest.mark.parametrize("on_read, socket", [
+    (_push_event, _NeverAccepted),
+    (_close_ourselves, WebSocket),
+    (_boom, WebSocket),
+], ids=["never-accepted", "closed-by-us", "other-runtime-error"])
+def test_receive_failure_without_a_departed_client_is_still_an_error(monkeypatch, caplog, on_read, socket):
+    receive_errors, _, closed, _ = _run(monkeypatch, caplog, on_read, socket=socket)
+
+    assert len(receive_errors) == 1
+    assert "reason=receive_failed" in closed
+    assert [r for r in caplog.records if r.exc_info and r.getMessage().startswith("ws receive failed")]
