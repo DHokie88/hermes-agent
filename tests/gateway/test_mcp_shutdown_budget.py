@@ -9,6 +9,7 @@ loop, never ran in time.
 from __future__ import annotations
 
 import asyncio
+import subprocess
 import sys
 import threading
 import time
@@ -258,3 +259,102 @@ def test_a_slow_server_is_closed_and_forgotten_outside_the_gateway_stop(monkeypa
         registered = (scope, "slow") in store.servers
     assert closed.is_set(), "the slow close was cut off"
     assert not registered, "a half-closed server stayed registered; the reload would skip it"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["named", "single"])
+async def test_five_real_servers_one_stubborn_stop_inside_the_budget(tmp_path, monkeypatch, caplog, owner):
+    """The stubborn server's close, SIGTERM grace and loop drain overlap, so the whole stop fits."""
+    import json
+
+    import psutil
+
+    from tools.mcp import runtime
+    from tools.mcp.manager import discover_mcp_tools
+
+    launch, named_home = tmp_path / "launch", tmp_path / "launch" / "profiles" / "named"
+    named_home.mkdir(parents=True)
+    home = named_home if owner == "named" else launch
+    common = {"command": sys.executable, "cwd": str(REPO), "env": {"PYTHONPATH": str(REPO)}, "trust": "full"}
+    servers = {f"good{i}": {**common, "args": ["-m", "tests.tools.mcp.fixtures.fake_mcp_server"]} for i in range(4)}
+    servers["stuck"] = {**common, "args": [str(STUBBORN)]}
+    (home / "config.yaml").write_text(json.dumps({"mcp_servers": servers}), encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(launch))
+    config = SimpleNamespace(multiplex_profiles=owner != "single",
+                             _runtime_profile_homes=[("default", launch), ("named", named_home)])
+
+    with reset_mcp_state():
+        if owner == "named":
+            with _profile_runtime_scope(home, hydrate_secrets=False):
+                discover_mcp_tools()
+        else:
+            discover_mcp_tools()
+        pids = dict(runtime._stdio_pids)
+        assert len(pids) >= len(servers)
+        t0 = time.monotonic()
+        done = await run_mcp_shutdown.shutdown_mcp_servers_nonblocking(timeout=5.0, config=config)
+        elapsed = time.monotonic() - t0
+
+        def alive(pid: int) -> bool:
+            try:
+                return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+            except psutil.NoSuchProcess:
+                return False
+
+        deadline = time.monotonic() + 2.0  # SIGKILL was sent; the kernel ends the process a moment later
+        while (left := [pid for pid in pids if alive(pid)]) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+
+    home_name = "named" if owner == "named" else "default"
+    assert done, f"the stop was given up after {elapsed:.2f}s"
+    assert left == []
+    named = [r.getMessage() for r in caplog.records if "did not close within" in r.getMessage()]
+    assert len(named) == 1 and named[0].startswith(f"MCP server(s) stuck of profile '{home_name}'")
+
+
+def _child_that_ignores_sigterm() -> subprocess.Popen:
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True); signal.pause()"],
+        stdout=subprocess.PIPE, start_new_session=True)
+    child.stdout.readline()  # SIGTERM is ignored from here on
+    return child
+
+
+@pytest.mark.asyncio
+async def test_a_close_that_ends_only_with_its_process_does_not_outlast_the_stop(tmp_path, monkeypatch):
+    """Such a close ignores its cancellation too: with the SIGTERM grace after the loop drain, the
+    stop needed 2 s close + 3 s drain + 2 s grace and was given up at 5 s."""
+    from tools.mcp import runtime
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "launch"))
+    child = _child_that_ignores_sigterm()
+    asked: list[float] = []
+
+    class ClosesWithItsProcess:
+        name = "stuck"
+
+        async def shutdown(self):
+            asked.append(time.monotonic())
+            while child.poll() is None:
+                try:
+                    await asyncio.wait([asyncio.ensure_future(asyncio.Event().wait())], timeout=0.05)
+                except asyncio.CancelledError:
+                    continue
+
+    config, store = SimpleNamespace(multiplex_profiles=False), get_runtime_store()
+    try:
+        with reset_mcp_state():
+            _ensure_mcp_loop()
+            with store.lock:
+                store.servers["stuck"] = ClosesWithItsProcess()
+                runtime._stdio_pids[child.pid] = "stuck"
+                runtime._stdio_pgids[child.pid] = child.pid
+            done = await run_mcp_shutdown.shutdown_mcp_servers_nonblocking(timeout=5.0, config=config)
+            ended = child.poll() is not None
+    finally:
+        child.kill()
+        child.wait()
+        child.stdout.close()
+    assert done, "the stop was given up"
+    assert ended, "the stuck server's process outlived the stop"
+    assert len(asked) == 1, "a server that did not answer its close was asked again"

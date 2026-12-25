@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from contextlib import nullcontext
 from contextvars import Context
 from pathlib import Path
 from typing import Any
@@ -11,19 +12,30 @@ from typing import Any
 logger = logging.getLogger("gateway.run")
 
 
-def _close_profile_servers(profile_name: str, profile_home: Path, timeout: float) -> None:
-    """Close one profile's servers under its own runtime scope; name the ones that did not close."""
+def _close_profile_servers(profile_name: str, profile_home: Path | None, timeout: float, stuck: list[str]) -> None:
+    """Close one profile's servers under its own runtime scope (no home: a gateway serving only itself).
+
+    The ones that did not close are named, added to ``stuck`` and forgotten: they will not answer the
+    last pass either, so it must not wait for them again.
+    """
     from gateway.run import _profile_runtime_scope
     from tools.mcp.models import _MCP_SHUTDOWN_CLOSE_GRACE_SECONDS, current_registry_scope
-    from tools.mcp.runtime import owned_mcp_server_names, shutdown_mcp_servers
+    from tools.mcp.runtime import owned_mcp_server_names, release_mcp_servers, shutdown_mcp_servers
+    grace = min(timeout, _MCP_SHUTDOWN_CLOSE_GRACE_SECONDS)
     try:
-        with _profile_runtime_scope(Path(profile_home), hydrate_secrets=False):
+        with nullcontext() if profile_home is None else _profile_runtime_scope(Path(profile_home), hydrate_secrets=False):
             scope = current_registry_scope()
-            shutdown_mcp_servers(scope=scope, timeout=timeout, close_grace=min(timeout, _MCP_SHUTDOWN_CLOSE_GRACE_SECONDS))
-            stuck = owned_mcp_server_names(scope)
-        if stuck:
-            logger.warning("MCP server(s) %s of profile '%s' did not close within %.1fs; the last pass ends them",
-                           ", ".join(sorted(stuck)), profile_name, timeout)
+            # The launch profile's servers are unscoped, and neither scope nor names is the wildcard pass:
+            # it would close every other profile's servers from here and stop the loop under their passes.
+            names = owned_mcp_server_names(None) if scope is None else None
+            if scope is None and not names:
+                return
+            shutdown_mcp_servers(scope=scope, names=names, timeout=timeout, close_grace=grace)
+            left = sorted(release_mcp_servers(scope))
+        if left:
+            stuck.extend(left)
+            logger.warning("MCP server(s) %s of profile '%s' did not close within %.1fs; ending their processes",
+                           ", ".join(left), profile_name, grace)
     except Exception:
         logger.debug("MCP shutdown raised for profile '%s'", profile_name, exc_info=True)
 
@@ -31,15 +43,16 @@ def _close_profile_servers(profile_name: str, profile_home: Path, timeout: float
 def _close_all_servers(profile_homes: list, timeout: float) -> None:
     """Profile passes side by side, then the wildcard pass with what they left of ``timeout``."""
     from tools.mcp.models import _MCP_SHUTDOWN_CLOSE_GRACE_SECONDS
-    from tools.mcp.runtime import shutdown_mcp_servers
+    from tools.mcp.runtime import _kill_orphaned_mcp_children, shutdown_mcp_servers
     from tui_gateway.launch_profile_policy import launch_profile_scope_if_multiplexed
     reserve = min(1.0, timeout / 2)
     started = time.monotonic()
+    stuck: list[str] = []
     workers = [
         # health: allow HX012 -- a fresh context per profile pass: it binds its own scope, never the caller's
-        threading.Thread(target=Context().run, args=(_close_profile_servers, name, home, timeout - reserve),
+        threading.Thread(target=Context().run, args=(_close_profile_servers, name, home, timeout - reserve, stuck),
                          name=f"mcp-shutdown-{name}", daemon=True)
-        for name, home in profile_homes
+        for name, home in profile_homes or [("default", None)]
     ]
     for worker in workers:
         worker.start()
@@ -48,6 +61,15 @@ def _close_all_servers(profile_homes: list, timeout: float) -> None:
     wedged = [worker.name for worker in workers if worker.is_alive()]
     if wedged:
         logger.warning("MCP shutdown pass(es) still running after %.1fs: %s", timeout - reserve, ", ".join(wedged))
+    if stuck:
+        # Every pass had its grace, so each process still alive belongs to a stuck server: its SIGTERM
+        # grace runs beside the loop drain below, not after it. All of them, not by server name: servers
+        # that connect side by side can be booked under each other's name.
+        # health: allow HX012 -- a fresh context on purpose: signalling a process reads no profile
+        reaper = threading.Thread(target=Context().run, args=(_kill_orphaned_mcp_children, True),
+                                  name="mcp-shutdown-reap", daemon=True)
+        workers.append(reaper)
+        reaper.start()
     try:
         with launch_profile_scope_if_multiplexed():
             left = max(reserve, started + timeout - time.monotonic())

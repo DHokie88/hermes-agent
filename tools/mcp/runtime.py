@@ -901,6 +901,16 @@ def owned_mcp_server_names(scope: Optional[str]) -> set[str]:
         }
 
 
+def release_mcp_servers(scope: Optional[str]) -> set[str]:
+    """Forget the servers still owned by ``scope`` and return their names; the caller ends their processes."""
+    with _store.lock:
+        keys = [key for key in _store.servers if _store.scope_keys.get(key, _key_scope(key)) == scope]
+        for key in keys:
+            _store.servers.pop(key, None)
+            _store.scope_keys.pop(key, None)
+        return {_key_name(key) for key in keys}
+
+
 def connected_mcp_server_names() -> set[str]:
     with _store.lock:
         return {_key_name(key) for key in _store.servers}
