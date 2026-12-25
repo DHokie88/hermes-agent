@@ -74,15 +74,33 @@ def test_exact_catalog_name_still_warns(monkeypatch, caplog):
 @pytest.mark.parametrize("model, expected", [
     ("qwen/qwen3.6-plus", 1_048_576),  # bare catalog name behind an org prefix
     ("anthropic/claude-opus-4-6", 1_000_000),  # and in the other version spelling
-    ("deepseek-ai/DeepSeek-V3.2", 65_536),  # mixed-case org/name row
-    ("deepseek-v3.2", None),  # that row is one host's limit, not the bare model's
-    ("zai-org/GLM-5", 202_752),  # the org/name row wins over the bare "glm-5" row
+    ("deepseek-ai/DeepSeek-V3.2", None),  # the resolver never reaches that mixed-case row
+    ("deepseek-v3.2", None),
+    ("zai-org/GLM-5", 204_800),  # what the resolver uses: the bare "glm-5" row
     ("qwen/qwen4", None),
+    ("local:qwen3.6-plus", 1_048_576),  # provider prefix
 ])
 def test_catalog_name_counts_only_when_exact(monkeypatch, model, expected):
     from agent import model_metadata
     monkeypatch.setattr(model_metadata, "_load_model_metadata_disk_cache", dict)
     assert context_pin.advertised_context_length(model) == expected
+
+
+def test_catalog_never_advertises_a_number_the_resolver_would_not_use(monkeypatch):
+    from agent import model_metadata as mm
+    monkeypatch.setattr(mm, "_load_model_metadata_disk_cache", dict)
+    for key in mm.DEFAULT_CONTEXT_LENGTHS:
+        for model in (key, key.lower(), "vendor/" + key.rsplit("/", 1)[-1]):
+            advertised = context_pin.advertised_context_length(model)
+            if advertised is not None:
+                assert advertised == mm._longest_key_match(mm.DEFAULT_CONTEXT_LENGTHS, model.lower())[1], model
+
+
+def test_models_dev_entry_is_advertised(monkeypatch):
+    from agent import model_metadata
+    monkeypatch.setattr(model_metadata, "_load_model_metadata_disk_cache",
+                        lambda: {"vendor/model-x": {"context_length": 64_000}})
+    assert context_pin.advertised_context_length("vendor/model-x") == 64_000
 
 
 def test_pinned_label_only_when_shown_value_is_the_pin():
