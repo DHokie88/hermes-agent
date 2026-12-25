@@ -161,6 +161,10 @@ for _key in SCRATCH_TMP_ENV_VARS:
         if any(_path.is_relative_to(_root) for _root in _guarded_tmp_roots):
             del os.environ[_key]
 tempfile.tempdir = None  # re-resolve after stripping guarded temp directories
+# Leave one in a git checkout or a user's home too: the code under test would judge tmp_path by that place.
+from tests._fixtures.temp_root import leave_leaking_temp_dir
+
+leave_leaking_temp_dir()
 os.environ.setdefault("TMPDIR", tempfile.gettempdir())
 
 if _hermes_home_points_at_production(os.environ.get("HERMES_HOME", "")):
