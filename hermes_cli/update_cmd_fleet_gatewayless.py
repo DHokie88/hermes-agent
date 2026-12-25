@@ -10,7 +10,11 @@ to an older update and says nothing about what runs now.
 
 from __future__ import annotations
 
+import json
+import logging
 from dataclasses import asdict
+
+logger = logging.getLogger("hermes_cli.update_cmd")
 
 
 def runtime_outside_gateway_evidence(runtime: dict) -> bool:
@@ -47,3 +51,42 @@ def host_owes_no_gateway_restart() -> bool:
         if not (isinstance(state, str) and state in _NOT_EXPECTED_STATES):
             return False
     return all(runtime_outside_gateway_evidence(asdict(runtime)) for runtime in collect_runtime_inventory().runtimes)
+
+
+def startup_owes_nothing_beyond(starting_profile: str) -> bool:
+    """Read-only, startup-only: the armed marker owes nothing but the gateway starting now.
+
+    ``hermes gateway run`` reaches the startup hint before it registers itself, so the fleet
+    cannot yet show the very gateway the marker owes. That gateway loads the checkout on disk,
+    so its own profile cannot be serving pre-update modules: it is excused. Every other owed
+    identity must be covered by a live row, and every live row must already be current at HEAD.
+    Never clears the marker: the stored obligation stands for the next command.
+    """
+    from hermes_cli.update_cmd import _current_checkout_sha
+    from hermes_cli.update_cmd_fleet import (
+        _fleet_covered_gateways,
+        _fleet_restart_obligation_armed,
+        _marker_owed_gateways,
+        _obligation_fields,
+    )
+    from hermes_cli.update_receipt import collect_fleet_versions, row_is_external
+
+    if not _fleet_restart_obligation_armed():
+        return False
+    fields = _obligation_fields()
+    target = _current_checkout_sha()
+    if fields is None or not target or fields.get("expected_sha", "").strip() != target:
+        return False
+    try:
+        owed = _marker_owed_gateways(json.loads(fields.get("inventory", "null")))
+        fleet = collect_fleet_versions()
+    except Exception as exc:  # a probe failure keeps the warning, as before
+        logger.debug("Startup fleet-restart probe failed; keeping warning: %s", exc, exc_info=True)
+        return False
+    if owed is None:
+        return False
+    live = [row for row in fleet if not row_is_external(row)]
+    covered = _fleet_covered_gateways(live)
+    if covered is None or not owed - {("gateway", starting_profile)} <= covered:
+        return False
+    return all(row.get("state") == "current" and str(row.get("code_sha")) == target for row in live)

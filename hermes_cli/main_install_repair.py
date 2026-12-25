@@ -192,9 +192,13 @@ def _recover_update_debts_on_startup() -> None:
     # still owed by a previous update without restarting services here.
     if "update" not in sys.argv[1:]:
         try:
+            from hermes_cli._parser import command_argv
+            from hermes_cli.profiles import get_active_profile_name
             from hermes_cli.update_cmd_fleet import _warn_pending_fleet_restart_on_startup
 
-            _warn_pending_fleet_restart_on_startup()
+            # The gateway being started is the one process the fleet cannot yet show as current.
+            starting = get_active_profile_name() if command_argv(sys.argv[1:])[:2] == ["gateway", "run"] else None
+            _warn_pending_fleet_restart_on_startup(starting_profile=starting)
         except Exception:  # a startup warning never blocks the launch it warns about
             logger.debug("pending fleet restart check failed", exc_info=True)
     from hermes_cli.update_pause_record import recover as _recover_paused_gateways

@@ -1163,3 +1163,81 @@ def test_completion_arms_obligation_with_checkout_sha_when_head_capture_empty(mo
         {"expected_sha": "", "receipt": {"update_id": "u1"}, "windows_resume": None})
 
     assert armed == [checkout]
+
+
+# ── The gateway starting now is not "still on old code" (the startup warning's own gateway) ──
+#
+# `hermes gateway run` reaches the startup hint before it registers itself, so the fleet lacks
+# the very gateway the marker owes: the warning named the process that was about to be current.
+# Only that profile is excused, and only when every other owed identity and live gateway is
+# already current at HEAD. The marker is never cleared by the startup read.
+
+
+def _start_gateway(monkeypatch, argv, profile="default"):
+    monkeypatch.setattr("sys.argv", argv)
+    monkeypatch.setattr("hermes_cli.profiles.get_active_profile_name", lambda: profile)
+    main_install_repair._recover_update_debts_on_startup()
+
+
+@pytest.mark.parametrize(
+    "fleet",
+    [
+        [],
+        [{"profile": "coder", "pid": 43, "code_sha": "e" * 40, "code_version": "0.21.0", "state": "current"}],
+    ],
+    ids=["only-the-starting-gateway-owed", "other-owed-gateway-current"],
+)
+def test_startup_gateway_run_silent_for_its_own_absence(monkeypatch, capsys, fleet):
+    disk_sha = "e" * 40
+    profiles = ("default",) if not fleet else ("default", "coder")
+    update_cmd._write_fleet_restart_pending_marker(expected_sha=disk_sha, runtimes=[{"kind": "gateway", "profile": p} for p in profiles])
+    _patch_marker_sha(monkeypatch, disk_sha)
+    monkeypatch.setattr("hermes_cli.update_receipt.collect_fleet_versions", lambda **kwargs: fleet)
+
+    _start_gateway(monkeypatch, ["hermes", "gateway", "run"])
+
+    assert capsys.readouterr().err == ""
+    # The startup read never clears the stored obligation; the next ordinary command still owns it.
+    assert update_cmd_fleet._fleet_restart_obligation_armed()
+
+
+def test_startup_gateway_run_still_warns_for_other_gateway_on_old_code(monkeypatch, capsys):
+    disk_sha = "e" * 40
+    update_cmd._write_fleet_restart_pending_marker(expected_sha=disk_sha, runtimes=[{"kind": "gateway", "profile": p} for p in ("default", "coder")])
+    _patch_marker_sha(monkeypatch, disk_sha)
+    monkeypatch.setattr(
+        "hermes_cli.update_receipt.collect_fleet_versions",
+        lambda **kwargs: [{"profile": "coder", "pid": 43, "code_sha": "0" * 40, "code_version": "0.20.0", "state": "stale"}],
+    )
+
+    _start_gateway(monkeypatch, ["hermes", "gateway", "run"])
+
+    assert "did not restart running gateways" in capsys.readouterr().err
+    assert update_cmd_fleet._fleet_restart_obligation_armed()
+
+
+def test_startup_gateway_run_still_warns_when_same_profile_runs_old_code(monkeypatch, capsys):
+    disk_sha = "e" * 40
+    update_cmd._write_fleet_restart_pending_marker(expected_sha=disk_sha, runtimes=[{"kind": "gateway", "profile": "default"}])
+    _patch_marker_sha(monkeypatch, disk_sha)
+    monkeypatch.setattr(
+        "hermes_cli.update_receipt.collect_fleet_versions",
+        lambda **kwargs: [{"profile": "default", "pid": 42, "code_sha": "0" * 40, "code_version": "0.20.0", "state": "stale"}],
+    )
+
+    _start_gateway(monkeypatch, ["hermes", "gateway", "run"])
+
+    assert "did not restart running gateways" in capsys.readouterr().err
+    assert update_cmd_fleet._fleet_restart_obligation_armed()
+
+
+def test_ordinary_command_still_warns_while_no_gateway_restarted(monkeypatch, capsys):
+    disk_sha = "e" * 40
+    update_cmd._write_fleet_restart_pending_marker(expected_sha=disk_sha, runtimes=[{"kind": "gateway", "profile": "default"}])
+    _patch_marker_sha(monkeypatch, disk_sha)
+    monkeypatch.setattr("hermes_cli.update_receipt.collect_fleet_versions", lambda **kwargs: [])
+
+    _start_gateway(monkeypatch, ["hermes", "status"])
+
+    assert "did not restart running gateways" in capsys.readouterr().err
+    assert update_cmd_fleet._fleet_restart_obligation_armed()

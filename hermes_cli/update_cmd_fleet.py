@@ -503,17 +503,23 @@ def _warn_pending_fleet_restart(*, startup: bool = False) -> None:
         print("  Run `hermes update` or `hermes gateway restart`.", file=stream)
 
 
-def _warn_pending_fleet_restart_on_startup() -> None:
-    """Cheap CLI-startup hint. Never restarts; never raises."""
+def _warn_pending_fleet_restart_on_startup(*, starting_profile: str | None = None) -> None:
+    """Cheap CLI-startup hint. Never restarts; never raises.
+
+    ``starting_profile`` is set only by ``hermes gateway run`` for its own profile.
+    """
     from hermes_cli.update_receipt import read_latest_receipt
     from hermes_cli.update_serve_obligations import retain_receipt_manual_serves, warn_pending_manual_serves
+    from hermes_cli.update_cmd_fleet_gatewayless import startup_owes_nothing_beyond
 
     receipt = read_latest_receipt() or {}
     pending_manual = None
     with suppress(Exception):
         pending_manual = retain_receipt_manual_serves(receipt)
     with suppress(Exception):
-        if _update_owes_fleet_restart(receipt=receipt, pending_manual=pending_manual):
+        if _update_owes_fleet_restart(receipt=receipt, pending_manual=pending_manual) and not (
+            starting_profile and startup_owes_nothing_beyond(starting_profile)
+        ):
             _warn_pending_fleet_restart(startup=True)
     with suppress(Exception):
         warn_pending_manual_serves(startup=True, pending_manual=pending_manual)
