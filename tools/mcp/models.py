@@ -85,6 +85,11 @@ _STDIO_RESPAWN_WAIT_SEC = 15.0
 _DEFAULT_KEEPALIVE_INTERVAL = 180
 _MIN_KEEPALIVE_INTERVAL = 5
 _MCP_LOOP_DRAIN_TIMEOUT = 3.0
+# How long one server gets to answer its close before it is treated as stuck and handed to the
+# trailing reap pass. A server that ignores its close will not answer it later; waiting the whole
+# shutdown budget for it only starves the pass that has to stop its process (the SIGTERM grace in
+# _kill_orphaned_mcp_children), so the stop loses its full budget to a single hang.
+_MCP_SHUTDOWN_CLOSE_GRACE_SECONDS = 2.0
 _JSONRPC_METHOD_NOT_FOUND = -32601
 _MCP_LIST_MAX_PAGES = 50
 _CONNECT_RETRY_BASE_BACKOFF_SEC, _CONNECT_RETRY_MAX_BACKOFF_SEC = 30.0, 600.0

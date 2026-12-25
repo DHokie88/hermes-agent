@@ -23,6 +23,8 @@ from gateway import run_mcp_shutdown
 from gateway.run import _profile_runtime_scope
 from hermes_constants import get_hermes_home
 from tests.tools.mcp.fixtures import reset_mcp_state
+from tools.mcp.models import get_runtime_store
+from tools.mcp.runtime import _ensure_mcp_loop, owned_mcp_server_names, shutdown_mcp_servers
 
 REPO = Path(__file__).resolve().parents[2]
 STUBBORN = REPO / "tests" / "tools" / "mcp" / "fixtures" / "stubborn_mcp_server.py"
@@ -186,3 +188,49 @@ async def test_no_mcp_child_survives_the_stop(tmp_path, monkeypatch, caplog):
             left = children()
     assert left == [], f"MCP children left after the stop: {left}"
     assert "stuck of profile 'p01' did not close" in caplog.text
+
+
+class _CloseProbeServer:
+    """A stand-in MCP server: its close returns at once, or never answers (blocks on an Event)."""
+
+    def __init__(self, name: str, *, hang: asyncio.Event | None = None):
+        self.name = name
+        self._hang = hang
+
+    async def shutdown(self):
+        if self._hang is not None:
+            await self._hang.wait()
+
+
+def test_one_stuck_server_among_five_is_named_alone_and_the_others_are_forgotten():
+    """shutdown_mcp_servers bounds each server's close on its own.
+
+    The live stop (t_8948c054) named all five servers of one profile together: the single batch
+    gather cleaned the registry only once every server had answered, so one server that never
+    answered its close held the batch to the budget and was named with the four that had already
+    closed. With the per-server close the four that answer are forgotten as they finish, and only
+    the stuck one stays registered for the trailing pass to name and reap.
+    """
+    scope = "/probe/default"
+    good = ["canva", "cloudflare", "crawl4ai", "hugging_face"]
+    stuck = "yahoo_thunderbird"
+    store = get_runtime_store()
+    probes: dict[str, _CloseProbeServer] = {}
+    with reset_mcp_state():
+        _ensure_mcp_loop()
+        for name in [*good, stuck]:
+            srv = _CloseProbeServer(name, hang=asyncio.Event() if name == stuck else None)
+            probes[name] = srv
+            with store.lock:
+                store.servers[(scope, name)] = srv
+                store.scope_keys[(scope, name)] = scope
+        t0 = time.monotonic()
+        shutdown_mcp_servers(scope=scope, timeout=4.0)
+        elapsed = time.monotonic() - t0
+        named = owned_mcp_server_names(scope)
+        still_registered = {name for name in [*good, stuck] if (scope, name) in store.servers}
+        probes[stuck]._hang.set()  # let the fixture cleanup's wildcard pass close it at once
+    assert named == {stuck}, f"the trailing pass would name {sorted(named)}, expected only {stuck}"
+    assert still_registered == {stuck}, f"servers still registered after the pass: {sorted(still_registered)}"
+    # A server that never answers is cut at the close grace, not held to the whole budget.
+    assert elapsed < 3.5, f"one stuck server consumed {elapsed:.2f}s of the 4s budget"

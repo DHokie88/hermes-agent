@@ -538,6 +538,12 @@ def shutdown_mcp_servers(*, scope: Optional[str] = None, names: Optional[set] = 
     Passing neither ``scope`` nor ``names`` stops every server across all scopes.
     Passing ``scope=None`` with ``names={...}`` stops only the named unscoped servers;
     passing a concrete ``scope`` restricts shutdown to that profile scope.
+
+    Each server's close is bounded on its own (``_MCP_SHUTDOWN_CLOSE_GRACE_SECONDS``): a server
+    that does not answer is left registered so ``owned_mcp_server_names`` still names it and the
+    trailing pass reaps its process, while every server that did answer is forgotten as it finishes.
+    One stuck server therefore costs only itself — it neither holds the batch to ``timeout`` nor is
+    it named together with the servers that closed.
     """
     wildcard = scope is None and names is None
     with _store.lock:
@@ -572,17 +578,46 @@ def shutdown_mcp_servers(*, scope: Optional[str] = None, names: Optional[set] = 
             _store.adopted_identities.pop(key, None)
 
     if servers_snapshot:
+        # Each server's close is bounded on its own. The servers that answer within the grace are
+        # forgotten as they finish; one that does not answer is left registered so the trailing pass
+        # names it and reaps its process. asyncio.wait — not gather — is what makes a stuck server
+        # cost only itself: gather must wait for every coroutine, and a server whose close will not
+        # return holds the whole batch to the budget and is named together with the four that already
+        # closed (the live stop lost its full 5s that way). wait() stops at the grace without
+        # cancelling-and-blocking, so the pass returns on time; the unanswered close tasks are
+        # cancelled here and their processes are reaped by the loop drain.
+        grace = min(timeout, _models._MCP_SHUTDOWN_CLOSE_GRACE_SECONDS)
+
         async def _shutdown():
-            results = await asyncio.gather(*(server.shutdown() for server in servers_snapshot), return_exceptions=True)
-            for server, result in zip(servers_snapshot, results):
-                if isinstance(result, Exception):
-                    logger.debug("Error closing MCP server '%s': %s", server.name, result)
+            async def _close_one(server: Any) -> None:
+                try:
+                    await server.shutdown()
+                except Exception as exc:
+                    logger.debug("Error closing MCP server '%s': %s", server.name, exc)
+
+            task_to_key = {}
+            tasks = []
+            for key, server in zip(selected, servers_snapshot):
+                task = asyncio.ensure_future(_close_one(server))
+                task_to_key[task] = key
+                tasks.append(task)
+            done, pending = await asyncio.wait(tasks, timeout=grace)
             with _store.lock:
-                for key in selected:
+                for task in done:
+                    key = task_to_key[task]
                     _store.servers.pop(key, None)
                     _store.scope_keys.pop(key, None)
-                clear_selected_status()
+                for key in selected_status:
+                    if key in _store.servers:
+                        continue  # did not answer: stays registered so the trailing pass names it
+                    _store.connect_errors.pop(key, None)
+                    _store.scope_keys.pop(key, None)
+                    _store.tool_scopes.pop(key, None)
+                    _store.adopted_identities.pop(key, None)
+                _store.connecting.difference_update(selected_status)
                 _clear_connect_cooldowns(None if wildcard else selected_status)
+            for task in pending:
+                task.cancel()  # wound down by the loop drain, which also reaps the process
 
         with _store.lock:
             loop = _store.loop
