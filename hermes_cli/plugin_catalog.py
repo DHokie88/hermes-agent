@@ -469,8 +469,33 @@ def resolved_removed_entries() -> list[RemovedEntry]:
 def cached_removed_entries() -> list[RemovedEntry]:
     """In-tree list UNION the last fetched live copy, with NO network round-trip — for the load-time and
     ``enable`` checks that run in every process and must never block on a dead catalog host."""
-    cached = _stale_live_cache(_live_cache_path()) or {}
-    return load_removed_list() + _removed_from_list(cached.get("removed"))
+    return load_removed_list() + _removed_from_list(_cached_live_removed(_live_cache_path()))
+
+
+# The raw ``removed`` value of recently read live copies, by sha256 of the file. Every enabled plugin of every
+# profile asks at load time, and parsing the whole catalog for a handful of names dominated a gateway start.
+# The file is still read each time, so a rewritten copy counts at once.
+_LIVE_REMOVED_MAX = 8
+_live_removed: dict[str, tuple[Any]] = {}
+
+
+def _cached_live_removed(cache: Path) -> Any:
+    """``removed`` of the cached live copy whatever its age; ``None`` when missing, unreadable or not an object."""
+    try:
+        if not cache.is_file():
+            return None
+        body = cache.read_bytes()
+        digest = hashlib.sha256(body).hexdigest()
+        kept = _live_removed.get(digest)  # one lookup: another thread may clear the dict in between
+        if kept is None:
+            data = json.loads(body.decode("utf-8-sig"))
+            kept = (data.get("removed") if isinstance(data, dict) else None,)
+            if len(_live_removed) >= _LIVE_REMOVED_MAX:
+                _live_removed.clear()
+            _live_removed[digest] = kept
+        return kept[0]
+    except (OSError, ValueError, RecursionError):
+        return None
 
 
 def match_removed(

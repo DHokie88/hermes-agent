@@ -101,3 +101,41 @@ def test_an_old_or_rewritten_download_is_not_shared(server, homes, monkeypatch):
     homes(2)
     pc.fetch_live_catalog()
     assert server.requests == 3
+
+
+def test_the_offline_kill_list_parses_equal_copies_once_and_sees_every_rewrite(homes, monkeypatch):
+    monkeypatch.setattr(pc, "_live_removed", {}, raising=False)
+    parsed = []
+    real = json.loads
+
+    def loads(text, *args, **kwargs):
+        parsed.append(len(text))
+        return real(text, *args, **kwargs)
+
+    monkeypatch.setattr(pc.json, "loads", loads)
+
+    def live_names():
+        return [entry.name for entry in pc.cached_removed_entries()[len(pc.load_removed_list()):]]
+
+    for index in range(3):
+        homes(index).write_text(json.dumps(_doc(["bad"])), encoding="utf-8")
+    for index in (0, 1, 2, 0):
+        homes(index)
+        assert live_names() == ["bad"]
+        pc.cached_removed_entries()[-1].name = "changed by a caller"
+    assert len(parsed) == 1
+
+    # Same size, same mtime: only the content tells that the list changed.
+    path = homes(1)
+    stat = path.stat()
+    path.write_text(json.dumps(_doc(["evl"])), encoding="utf-8")
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert live_names() == ["evl"]
+    homes(0)
+    assert live_names() == ["bad"]
+    for broken in ("[1]", "{", "\ufeff"):
+        path.write_text(broken, encoding="utf-8")
+        homes(1)
+        assert live_names() == []
+    path.unlink()
+    assert live_names() == []
