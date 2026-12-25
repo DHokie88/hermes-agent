@@ -563,6 +563,29 @@ class TestStubSchemaDrift(unittest.TestCase):
             self.assertIn("mode", inspect.signature(namespace["patch"]).parameters)
 
 
+def test_read_file_char_offset_reaches_the_real_tool(tmp_path, monkeypatch):
+    """Through the real sandbox, RPC and registry; positional path/offset/limit calls keep their meaning."""
+    from tools.builtin.files import tool as files_tool
+
+    target = tmp_path / "f.txt"
+    target.write_text("one\ntwo\n", encoding="utf-8")
+    seen, real = [], files_tool.read_file_tool
+
+    def spy(**kwargs):
+        seen.append((kwargs["offset"], kwargs["limit"], kwargs["char_offset"]))
+        return real(**kwargs)
+
+    monkeypatch.setattr(files_tool, "read_file_tool", spy)
+    result = json.loads(execute_code(
+        f"from hermes_tools import read_file\np = {str(target)!r}\n"
+        "print(read_file(p, offset=2, char_offset=7)['text'], read_file(p, 1, 1)['text'])",
+        task_id="char-offset", enabled_tools=["read_file"],
+    ))
+    assert result["status"] == "success", result
+    assert result["output"].split() == ["two", "one"]
+    assert seen == [(2, 2000, 7), (1, 1, 0)]
+
+
 # ---------------------------------------------------------------------------
 # build_execute_code_schema
 # ---------------------------------------------------------------------------
