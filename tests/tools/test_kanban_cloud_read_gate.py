@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent import live_route
-import tools.kanban_tools  # noqa: F401  -- registers kanban_show and kanban_attachments
+import tools.kanban_tools  # registers kanban_show and kanban_attachments
 
 
 @pytest.fixture

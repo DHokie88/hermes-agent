@@ -24,7 +24,7 @@ def discovery(monkeypatch):
 
 
 def test_vision_payment_fallback_skips_text_only_discovery_model(discovery):
-    client, model, label = ac._try_payment_fallback("paid-provider", "vision", reason="payment error")
+    _client, model, label = ac._try_payment_fallback("paid-provider", "vision", reason="payment error")
     assert (label, model) == ("nous", "vision-model")
 
 
@@ -34,5 +34,5 @@ def test_vision_payment_fallback_gives_no_candidate_when_none_sees(monkeypatch, 
 
 
 def test_other_tasks_keep_the_payment_fallback_unchanged(discovery):
-    client, model, label = ac._try_payment_fallback("paid-provider", "compression", reason="payment error")
+    _client, model, label = ac._try_payment_fallback("paid-provider", "compression", reason="payment error")
     assert (label, model) == ("openrouter", "text-model")
