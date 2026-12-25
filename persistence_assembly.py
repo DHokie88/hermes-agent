@@ -389,8 +389,11 @@ def storage_health(scope: ProfileScope) -> StorageHealth:
 
 
 def store_exists(scope: ProfileScope) -> bool:
-    """Whether ``scope`` has a store yet, answered by its readiness probe without opening, creating or migrating it."""
-    return storage_health(scope).probe().detail != "not initialized"
+    """Whether ``scope`` has a store yet, answered without opening, creating or migrating it. Pollers ask this for
+    every served profile, so it is one stat, not the readiness probe (which opens a connection to read the schema).
+    Like ``storage_health``, it answers for the file the store lives at, whatever ``store_location`` says of a
+    provider without a file: a scope whose provider reports no location is still answered from its own store file."""
+    return _state_db(scope).exists()
 
 
 @contextmanager

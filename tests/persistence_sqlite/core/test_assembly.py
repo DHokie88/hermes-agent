@@ -122,6 +122,28 @@ def test_health_and_location_doors_answer_without_opening_a_store():
         assert health.probe() == handle.health.probe() == StorageProbe(status="ok", detail=None)
 
 
+def test_asking_whether_a_store_exists_opens_no_connection(monkeypatch):
+    """Two gateway loops ask this for every served profile, for the life of the process."""
+    import hermes_cli.sqlite_safe_read as safe_read
+
+    home = profile_home("epsilon")
+    scope = persistence_assembly.profile_scope(home=home)
+    assert persistence_assembly.store_exists(scope) is False
+    assert not (home / "state.db").exists()
+    with persistence_assembly.open_persistence(scope) as handle:
+        handle.state_meta.set("k", "v")
+        opened = []
+        real = safe_read.connect_tracked
+        monkeypatch.setattr(safe_read, "connect_tracked", lambda *a, **k: opened.append(a) or real(*a, **k))
+        assert persistence_assembly.store_exists(scope) is True
+        assert opened == []
+        persistence_assembly.storage_health(scope).probe()
+        assert len(opened) == 1  # the spy does see a probe's connection
+    # A damaged store is still a store: its callers open it and meet the damage there.
+    (home / "state.db").write_bytes(b"not a database" * 100)
+    assert persistence_assembly.store_exists(scope) is True
+
+
 def test_close_stores_under_sweeps_and_the_handle_reacquires():
     home = profile_home("epsilon")
     with persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=home)) as handle:
