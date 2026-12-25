@@ -20,6 +20,7 @@ from typing import Any, Callable
 from tui_gateway import server
 from agent.message_sanitization import _sanitize_surrogates
 from gateway.session_presence import INPUT_METHODS, ClientPresence, receipt_time as presence_receipt_time
+from hermes_cli.web_server_keepalive import SERVER_CUT_EXTENSION
 from tui_gateway.event_replay import STREAMING_EVENT_TYPES, replay_epoch
 from tui_gateway.transport import FanoutBatch, accepts_encoded, serialize_frame
 from tui_gateway.ws_legacy_fallback import dispatch_legacy, legacy_fallback_allowed
@@ -213,6 +214,12 @@ def _peer_has_left(ws: Any, transport: WSTransport | None, exc: BaseException) -
         return False
     return ((transport is not None and transport.peer_gone)
             or getattr(ws, "client_state", None) == _WebSocketState.DISCONNECTED)
+
+
+def _cut_by_server(ws: Any) -> bool:
+    """The listener's drain guard reset this socket: what looks like the client leaving was not."""
+    extensions = (getattr(ws, "scope", None) or {}).get("extensions")
+    return bool(extensions and extensions.get(SERVER_CUT_EXTENSION))
 
 
 class WSTransport:
@@ -1108,6 +1115,10 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
     except (_SendFailed, _LaneStalled):
         pass
     finally:
+        # One place for every path that blames the client (failed send, failed read, disconnect
+        # message): asked before teardown, so a cut made during it cannot rename an earlier end.
+        if _cut_by_server(ws) and not lanes.lane_stalled:
+            lanes.disconnect_reason = "server_cut"
         await lanes.shutdown()
         if lanes.authority_connection is not None:
             # After the dispatcher drained: an in-flight authority call must not see its connection closed.

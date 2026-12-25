@@ -245,6 +245,11 @@ _TCP_INFO_BYTES_ACKED = 120
 
 _DRAIN_GUARDED: dict[Any, type[Any]] = {}
 
+#: Key in the connection's ASGI ``scope["extensions"]``: the drain guard reset this socket. The app
+#: only sees an ordinary disconnect, so this is how it tells a server cut from a client that left.
+#: ``extensions``, not ``state``: the plugin-socket wrappers copy ``state``, and share the other.
+SERVER_CUT_EXTENSION = "hermes.server_cut"
+
 
 def _sock_counters(sock: Any) -> Optional[tuple[int, int]]:
     """``(unsent, acked)`` for one TCP socket: the kernel send queue (``SIOCOUTQ``: bytes not yet
@@ -358,6 +363,9 @@ def _make_drain_guard_protocol(base: type) -> type:
                 _log.warning("ws peer %s acknowledged nothing for %.0fs (%d bytes outstanding): resetting the connection",
                              getattr(self, "client", None), WS_WRITE_STALL_ABORT_S, outstanding)
                 _zero_linger(self.transport.get_extra_info("socket"))
+                extensions = getattr(self, "scope", {}).get("extensions")
+                if extensions is not None:  # no scope yet: the app has nothing to report
+                    extensions[SERVER_CUT_EXTENSION] = True
                 self.transport.abort()
                 return
             self._schedule_drain_check()

@@ -236,6 +236,10 @@ def test_a_frozen_client_is_disconnected_and_an_idle_healthy_one_is_kept(listene
     quiet_peer = f"127.0.0.1:{quiet.getsockname()[1]}"
     wait_until(lambda: any(line.startswith(f"ws closed peer={quiet_peer} ") for line in lines),
                what="the quiet frozen peer's socket to be torn down", timeout=30)
+    # The server cut both sockets, and the close lines say so instead of blaming the client.
+    for peer in (frozen_peer, quiet_peer):
+        closed = next(line for line in lines if line.startswith(f"ws closed peer={peer} "))
+        assert "reason=server_cut " in closed, closed
     # ...and the connection was reset, not left to the kernel to flush the unread megabytes: a
     # client that wakes up sees the reset (and reconnects) instead of a stale backlog.
     frozen.settimeout(10)

@@ -13,8 +13,9 @@ import logging
 from types import SimpleNamespace
 
 import pytest
-from starlette.websockets import WebSocket
+from starlette.websockets import WebSocket, WebSocketState
 
+from hermes_cli.web_server_keepalive import SERVER_CUT_EXTENSION
 from tui_gateway import server
 from tui_gateway import ws as ws_mod
 
@@ -89,6 +90,34 @@ def test_client_that_left_before_the_ready_frame_is_not_an_error(monkeypatch, ca
     assert errors == []
     assert "reason=client_left" in closed
     assert torn_down
+
+
+@pytest.mark.parametrize("sends_before_gone", [1, 2], ids=["ready-frame", "read-loop"])
+def test_send_that_finds_the_socket_cut_by_the_server_is_not_blamed_on_the_client(monkeypatch, caplog,
+                                                                               sends_before_gone):
+    class _CutByGuard(WebSocket):
+        async def accept(self, subprotocol=None, headers=None):
+            self.scope["extensions"] = {SERVER_CUT_EXTENSION: True}  # what the drain guard leaves behind
+            await super().accept(subprotocol, headers)
+
+    _, errors, closed, torn_down = _run(monkeypatch, caplog, _push_event, socket=_CutByGuard,
+                                        peer_gone_after=sends_before_gone)
+
+    assert errors == []
+    assert "reason=server_cut" in closed
+    assert torn_down
+
+
+async def _read_disconnect_then_close(ws, _transport):
+    await ws.close()
+    ws.client_state = WebSocketState.DISCONNECTED  # the peer's disconnect message was already read
+
+
+def test_receive_failure_after_the_peers_disconnect_was_read_is_quiet(monkeypatch, caplog):
+    _, errors, closed, _ = _run(monkeypatch, caplog, _read_disconnect_then_close)
+
+    assert errors == []
+    assert "reason=client_left" in closed
 
 
 class _BrokenReadySend(WebSocket):
