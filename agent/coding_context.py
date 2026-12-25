@@ -513,10 +513,14 @@ def detect_project_facts(root: Path) -> ProjectFacts:
 
 
 def _workspace_roots(cwd: Optional[str | Path]) -> tuple[Optional[Path], Optional[Path]]:
-    """(git_root, workspace_root) for *cwd*; workspace root is git root else marker root."""
+    """(git_root, workspace_root) for *cwd*; workspace root is git root else marker root. A dotfiles repo
+    at ``$HOME`` does not own a project below it: that project's own root wins, as outside a repo."""
     resolved = _resolve_cwd(cwd)
     git_root = _git_root(resolved)
-    return git_root, git_root or _marker_root(resolved)
+    if git_root is None or git_root == _home():
+        project = _marker_root(resolved)
+        return (None, project) if project else (git_root, git_root)
+    return git_root, git_root
 
 
 def project_facts_for(cwd: Optional[str | Path] = None) -> Optional[dict[str, Any]]:

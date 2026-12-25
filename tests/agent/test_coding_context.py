@@ -192,9 +192,15 @@ class TestHomeDotfilesGuard:
         monkeypatch.setattr(Path, "home", lambda: home)
         proj = home / "www" / "app"
         proj.mkdir(parents=True)
-        (proj / "package.json").write_text("{}")
+        (proj / "package.json").write_text('{"scripts": {"test": "vitest"}}')
         cfg = {"agent": {"coding_context": "auto"}}
         assert cc.is_coding_context(platform="cli", cwd=proj, config=cfg) is True
+        # Its checks are the project's, not the home's: a passing run must count as evidence.
+        facts = cc.project_facts_for(proj)
+        assert facts is not None and facts["root"] == str(proj) and facts["verifyCommands"]
+        block = cc.build_coding_workspace_block(proj)
+        assert f"- Root: {proj}\n" in block and "Branch:" not in block
+        assert f"- Root: {home}\n" in cc.build_coding_workspace_block(home)  # working on the dotfiles
 
 
 
