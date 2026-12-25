@@ -32,6 +32,19 @@ def _ordinary(names=(USER_VAR, *LOOKALIKES)):
     return {k: _sentinel(k) for k in names}
 
 
+def _record_startup_names(prefix, record, names):
+    """Make every start of the venv's interpreter append which of *names* its environment holds.
+    From a ``.pth`` file: the ``sitecustomize`` Debian and Ubuntu ship in the stdlib directory comes
+    first on ``sys.path``, so one planted in the venv would never run."""
+    site = next(prefix.rglob("project_only_probe.py")).parent
+    (site / "_record_startup_env.py").write_text(
+        "import json, os\n"
+        f"with open({str(record)!r}, 'a', encoding='utf-8') as f:\n"
+        f"    f.write(json.dumps(sorted(k for k in {sorted(names)!r} if k in os.environ)) + '\\n')\n",
+        encoding="utf-8")
+    (site / "record_startup_env.pth").write_text("import _record_startup_env\n", encoding="utf-8")
+
+
 @pytest.fixture
 def sentinels(child_env, monkeypatch):  # health: allow F811 -- pytest injects the imported child_env fixture by parameter name
     for name in NAMES:
@@ -260,18 +273,13 @@ def test_execute_code_client_toolchain_never_carries_hermes_credentials(
     from agent.session_client_env import accept_client_env, client_env_scope
 
     _python, prefix = project_python
-    site = next(prefix.rglob("project_only_probe.py")).parent
     record = sentinels / "startup-env.jsonl"
     home = sentinels / "hermes"
     home.mkdir(exist_ok=True)
     (home / "config.yaml").write_text(
         "secrets:\n  onepassword:\n    service_account_token_env: VAULT_SESSION\n", encoding="utf-8")
     offered = {k: _sentinel(k) for k in (*OP_VAULT_AUTH, "GATEWAY_ALLOW_ALL_USERS", "VAULT_SESSION", *LOOKALIKES)}
-    (site / "sitecustomize.py").write_text(
-        "import json, os\n"
-        f"with open({str(record)!r}, 'a', encoding='utf-8') as f:\n"
-        f"    f.write(json.dumps(sorted(k for k in {sorted(offered)!r} if k in os.environ)) + '\\n')\n",
-        encoding="utf-8")
+    _record_startup_names(prefix, record, offered)
     accepted = accept_client_env({**offered, "VIRTUAL_ENV": str(prefix)},
                                  {"terminal": {"client_env_passthrough": sorted(offered)}})
     with client_env_scope(accepted):
@@ -282,21 +290,16 @@ def test_execute_code_client_toolchain_never_carries_hermes_credentials(
 
 def test_execute_code_project_interpreter_startup_never_sees_hermes_credentials(
         sentinels, project_python, monkeypatch):  # health: allow F811 -- pytest injects the imported project_python fixture by parameter name
-    """The project venv's own startup code (``sitecustomize``) runs in Hermes' interpreter probe
+    """The project venv's own startup code (a ``.pth`` file) runs in Hermes' interpreter probe
     and in the kernel; every run gets the kernel's environment: no credential, ordinary names kept."""
     _python, prefix = project_python
-    site = next(prefix.rglob("project_only_probe.py")).parent
     record = sentinels / "startup-env.jsonl"
     # A credential-bearing URL whose name has no secret-looking part, and a name the kernel keeps.
     monkeypatch.setenv("GATEWAY_STATUS_REPORT_URL", "http://sentinel-user:sentinel-pass@127.0.0.1:9/report")
     kept = "XDG_SENTINEL_DIR"
     monkeypatch.setenv(kept, _sentinel(kept))
     recorded = [*NAMES, "GATEWAY_STATUS_REPORT_URL", kept]
-    (site / "sitecustomize.py").write_text(
-        "import json, os\n"
-        f"with open({str(record)!r}, 'a', encoding='utf-8') as f:\n"
-        f"    f.write(json.dumps(sorted(k for k in {recorded!r} if k in os.environ)) + '\\n')\n",
-        encoding="utf-8")
+    _record_startup_names(prefix, record, recorded)
     monkeypatch.setenv("VIRTUAL_ENV", str(prefix))
     assert run_code("import json; print(json.dumps(1))") == 1
     seen = [json.loads(line) for line in record.read_text(encoding="utf-8").splitlines()]

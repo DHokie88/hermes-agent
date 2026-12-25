@@ -1,6 +1,7 @@
 """Sandbox lifecycle the shells own: background refusal, teardown order, hidden directories, argv-prefix backends."""
 
 import gc
+import shlex
 import shutil
 import subprocess
 import sys
@@ -248,7 +249,11 @@ def test_a_timed_out_command_dies_inside_the_prefixed_sandbox(tmp_path: Path) ->
 def test_kill_and_stream_clients_get_the_sessions_environment_outside_its_scope(tmp_path: Path) -> None:
     pidfile, client_dir = tmp_path / "child.pid", tmp_path / "session-bin"
     client_dir.mkdir()
-    (client_dir / "session-only-client").symlink_to(shutil.which("env"))
+    # Not a link to ``env``: a multi-call coreutils (Ubuntu's uutils) refuses to run under another name.
+    # It detaches the command, so ending the client's own process group cannot stand in for the kill client.
+    client = client_dir / "session-only-client"
+    client.write_text(f'#!/bin/sh\nexec {shlex.join(Detached().exec_prefix() or ())} "$@"\n')
+    client.chmod(0o755)
     backend = Prefixed()
     backend.exec_prefix = lambda **_: ("session-only-client",)
     with client_env_scope({"PATH": f"{client_dir}:/usr/bin:/bin"}):
