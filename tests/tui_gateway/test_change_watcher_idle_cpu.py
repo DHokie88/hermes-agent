@@ -8,10 +8,13 @@ Regression tests for #165447 and #163930:
   changing on disk must not broadcast a spurious ``skills.changed`` event.
 - Repeated ticks over an unchanged served-profile set reuse resolved home paths instead of
   calling ``Path.resolve()`` on every 0.5 s tick.
+- An idle pass over N served homes neither copies N configs to learn N skin names, nor builds N
+  store scopes twice to learn N unchanged store paths; a change still shows on the very next pass.
 """
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -289,3 +292,85 @@ def test_watched_profile_homes_reuses_resolved_paths_across_idle_ticks(isolated_
     updated = server._watched_profile_homes()
     assert extra in updated.values()
     assert resolve_calls > after_first
+
+
+_HOMES = 8
+_PASSES = 10
+
+
+@pytest.fixture()
+def served_homes(isolated_watcher, monkeypatch):
+    """``_HOMES`` served profiles and one open host-scoped (Desktop) socket that follows them all."""
+    launch, events = isolated_watcher
+    homes = [launch / "profiles" / f"bot{i}" for i in range(_HOMES)]
+    for home in homes:
+        home.mkdir(parents=True)
+        (home / "config.yaml").write_text(
+            "display:\n  skin: ares\nproviders:\n  x:\n    api_key: ${WATCHER_FAKE_KEY}\n", encoding="utf-8")
+        (home / ".env").write_text("WATCHER_FAKE_KEY=not-a-key\n", encoding="utf-8")
+    monkeypatch.setattr(server, "_served_profile_homes", set(homes))
+    monkeypatch.setattr(server, "_last_skin_sig", None)
+    monkeypatch.setattr(server, "_skin_sig_by_home", {})
+
+    class Tab:
+        host_scoped = True
+
+        def __init__(self):
+            self.skins = []
+
+        def write(self, frame):
+            self.skins.append((frame["params"]["payload"]["profile"], frame["params"]["payload"]["name"]))
+            return True
+
+    tab = Tab()
+    monkeypatch.setattr(server, "_live_transports", {tab})
+    return homes, tab, events
+
+
+def _counted(monkeypatch, module, name):
+    calls, real = [], getattr(module, name)
+
+    def counting(*args, **kwargs):
+        calls.append(args)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, counting)
+    return calls
+
+
+def test_idle_pass_does_not_rebuild_every_store_scope(served_homes, monkeypatch):
+    import persistence_assembly
+    from persistence_assembly import open_persistence, profile_scope
+    homes, _tab, events = served_homes
+    for home in homes:
+        with open_persistence(profile_scope(home=home)) as store:
+            assert store.sessions is not None
+    monkeypatch.setattr(server, "_CHANGE_WATCHES", {
+        event: server._CHANGE_WATCHES[event] for event in ("sessions.changed", "groups.changed")})
+    server._broadcast_watched_changes(now=0.0)
+
+    scopes = _counted(monkeypatch, persistence_assembly, "profile_scope")
+    for i in range(_PASSES):
+        server._broadcast_watched_changes(now=1.0 + i)
+    # The groups watch asks for the active home's scope once per pass; the served homes cost none.
+    assert len(scopes) <= _PASSES
+    assert events == []
+
+
+def test_a_served_home_that_leads_elsewhere_is_seen_on_the_next_pass(isolated_watcher, monkeypatch, tmp_path):
+    """A remembered store path ends with the directory it was found in: a home symlink pointed at
+    another directory names that directory's store on the very next pass."""
+    first, second, link = tmp_path / "first", tmp_path / "second", tmp_path / "link"
+    first.mkdir()
+    second.mkdir()
+    monkeypatch.setattr(server, "_served_profile_homes", {link})
+
+    def stores():
+        return {entry.db_path for entry in server._sessions_sig().values()} - {Path(server._hermes_home) / "state.db"}
+
+    link.symlink_to(first, target_is_directory=True)
+    assert [stores(), stores()] == [{first / "state.db"}] * 2
+    link.unlink()
+    assert stores() == {link / "state.db"}
+    link.symlink_to(second, target_is_directory=True)
+    assert stores() == {second / "state.db"}

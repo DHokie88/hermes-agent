@@ -549,6 +549,34 @@ def _resolve_path_cached(path: Path) -> Path:
     return resolved
 
 
+# home -> ((st_dev, st_ino) of the home, the ``store_location`` that answered, its answer).
+_home_stores: dict[str, tuple[tuple[int, int], object, Path]] = {}
+
+
+def _home_store(home: Path) -> Path | None:
+    """``store_location(profile_scope(home=home))``, asked again only when *home* leads to another directory.
+    Two watches need it for every served home on every 0.5 s pass, and building the scope (an ``lstat`` per
+    path component, the profile name) cost far more than the store's own stats. One ``stat`` shows a home
+    that was replaced or whose symlink was repointed; a home that cannot be stat'ed is not remembered."""
+    from persistence_assembly import profile_scope, store_location
+
+    key = str(home)
+    try:
+        info = os.stat(home)
+    except OSError:
+        return store_location(profile_scope(home=home))
+    identity = (info.st_dev, info.st_ino)
+    kept = _home_stores.get(key)
+    if kept is not None and kept[0] == identity and kept[1] is store_location:
+        return kept[2]
+    location = store_location(profile_scope(home=home))
+    if location is not None and info.st_ino:
+        if len(_home_stores) >= _RESOLVED_PATHS_MAX:
+            _home_stores.clear()
+        _home_stores[key] = (identity, store_location, location)
+    return location
+
+
 def _profile_name_for_watched_home(home: Path, launch_home: Path, launch_resolved: Path | None = None) -> str:
     """Canonical profile id for one watched home (``'default'`` for the launch home unless
     it is itself a named profile directory under ``profiles/<name>``)."""
@@ -592,6 +620,7 @@ def _reset_change_notice_state() -> None:
     _change_notice_log.reset()
     _change_backoff.clear()
     _resolved_paths_cache.clear()
+    _home_stores.clear()
     _watched_homes_cache = None
 
 
@@ -603,12 +632,11 @@ def _sessions_sig():
     change signal. Hashing only those rows avoids false Desktop refreshes from
     unrelated state.db writes such as gateway heartbeats.
     """
-    from persistence_assembly import profile_scope, store_location
     from tui_gateway.change_notice_log import ProfileSessionSig
 
     sigs: dict[str, ProfileSessionSig] = {}
     for profile, root in _watched_profile_homes().items():
-        location = store_location(profile_scope(home=root))
+        location = _home_store(root)
         db_identity = None if location is None else _db_identity(location)
         content_sig = None if location is None else _session_db_content_sig(location)
         sigs[profile] = ProfileSessionSig(
@@ -817,7 +845,7 @@ def _groups_sig() -> dict:
     # active home, and each room service's store through its own handle; a store with no file is skipped.
     stores = {_resolve_path_cached(Path(path)): reader for path, reader in (
         *((location, (location, "profile"))
-          for location in (store_location(profile_scope(home=root)) for root in _watched_homes())),
+          for location in map(_home_store, _watched_homes())),
         (default_db_path(), (store_location(profile_scope()), "shared")),
         *((service.db_path, (service.store, service.placement)) for service in services)) if reader[0] is not None}
     rooms: dict[str, list] = {}
