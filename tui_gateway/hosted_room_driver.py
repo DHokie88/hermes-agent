@@ -110,6 +110,13 @@ def _fences(task: Mapping[str, Any]) -> dict[str, int]:
             "expected_cancel_generation": int(task["cancel_generation"])}
 
 
+# A multiplexed gateway starts every served profile's supervisor in the same instant, and each first pass reads
+# that profile's store: 32 at once used up the process's 24 pooled readers. So first passes take turns. A pass
+# that waited this long runs anyway, so a stalled store never holds another profile's rooms back.
+_FIRST_PASSES = threading.BoundedSemaphore(8)
+_FIRST_PASS_MAX_WAIT_SECONDS = 1.0
+
+
 class HostedRoomRuntime:
     """Run queued hosted-room tasks independently of Desktop connections."""
 
@@ -738,8 +745,10 @@ class HostedRoomRuntime:
 
     # ------------------------------------------------------------------ scheduling
     def _worker_loop(self) -> None:
+        first_pass = False  # holds one of _FIRST_PASSES
         try:
             delay = self.poll_interval_seconds
+            first_pass = _FIRST_PASSES.acquire(timeout=_FIRST_PASS_MAX_WAIT_SECONDS)
             while not self._stop.is_set():
                 # Clear before work so a write racing the cycle forces a follow-up pass.
                 self._wake.clear()
@@ -754,6 +763,9 @@ class HostedRoomRuntime:
                             self._idle_tick = False
                     except Exception as exc:  # health: allow BLE001 -- recorded; the next cycle retries
                         self._record_error(f"worker maintenance failed: {exc}")
+                if first_pass:
+                    _FIRST_PASSES.release()
+                    first_pass = False
                 with self._status_lock:
                     self._cycles += 1
                 # An empty pass owned no room, and rooms only appear through this service's
@@ -767,6 +779,8 @@ class HostedRoomRuntime:
                 delay = (min(delay * 2.0, self.idle_poll_backoff_max_seconds) if self._idle_tick and not woke
                          else self.poll_interval_seconds)
         finally:
+            if first_pass:  # stopped before its first pass
+                _FIRST_PASSES.release()
             while True:
                 with self._status_lock:
                     room_threads = tuple(t for t in self._room_threads.values() if t.is_alive())
