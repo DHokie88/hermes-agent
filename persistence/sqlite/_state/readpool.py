@@ -191,6 +191,11 @@ def _fd_headroom_ok(*, need: int = 1, fresh: bool = False) -> bool:
     return cached >= 0 and soft - cached - need >= _FD_HEADROOM_RESERVE
 
 
+# Which limit last refused this thread a read connection, for the warning. Per thread: the reader that warns
+# is the one that was refused, and another thread's refusal must not rename its limit.
+_refused = threading.local()
+
+
 def _reclaim_idle_read_conn_anywhere() -> bool:
     """Close one idle read connection on ANY path: the process ceiling is shared
     across files, so a quiet profile must not hold descriptors a busy one needs."""
@@ -277,14 +282,17 @@ class _PathReadBudget:
             global _read_open_denied_fd_headroom
             with _read_budgets_lock:
                 _read_open_denied_fd_headroom += 1
+            _refused.limit = "fds"
             return False
         # Acquire the per-path permit first (both are non-blocking): a path-saturated reader
         # never takes and returns a temporary process permit, preventing missed cross-path wakeups.
         if not self._acquire_path_permit(requester):
+            _refused.limit = "file"
             return False
         if self._acquire_process_permit():
             return True
         self.permits.release()
+        _refused.limit = "process"
         return False
 
     def release(self) -> None:
@@ -437,6 +445,19 @@ _pool_exhaustion_warned_at: dict[str, float] = {}
 _pool_exhaustion_suppressed: dict[str, int] = {}
 
 
+def _refusal_text() -> tuple[str, str]:
+    """(the limit that refused this thread, what it means when it keeps happening)."""
+    limit = getattr(_refused, "limit", "file")
+    if limit == "fds":
+        return (f"fewer than {_FD_HEADROOM_RESERVE} spare file descriptors under a limit of {_fd_soft_limit()}",
+                "something in this process is holding too many descriptors open")
+    slow = "long writes or slow storage (a network filesystem) are holding readers too"
+    if limit == "process":
+        return (f"{_READ_POOL_PROCESS_MAX} readers across all databases in this process",
+                f"many databases are being read at once, or {slow}")
+    return f"{_READ_POOL_MAX} readers for this database file", slow
+
+
 def note_read_pool_exhausted(db_path) -> None:
     """Log (rate-limited) that a read degraded to the locked writer connection for ``db_path``."""
     key = str(db_path)
@@ -448,11 +469,11 @@ def note_read_pool_exhausted(db_path) -> None:
             return
         _pool_exhaustion_warned_at[key] = now
         suppressed = _pool_exhaustion_suppressed.pop(key, 0)
+    limit, sustained = _refusal_text()
     logger.warning(
-        "read pool at capacity (%d) for %s; serving this read from the locked writer connection, so it waits "
-        "behind every in-flight write%s. Sustained, this means long writes or slow storage (a network "
-        "filesystem) are holding readers too. Logged at most once per %.0fs per database.",
-        _READ_POOL_MAX, db_path,
+        "read pool at capacity (%s) for %s; serving this read from the locked writer connection, so it waits "
+        "behind every in-flight write%s. Sustained, this means %s. Logged at most once per %.0fs per database.",
+        limit, db_path,
         f" ({suppressed} more reads since the last warning)" if last is not None else "",
-        _POOL_EXHAUSTION_WARN_INTERVAL_S,
+        sustained, _POOL_EXHAUSTION_WARN_INTERVAL_S,
     )

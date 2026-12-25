@@ -7,6 +7,7 @@ reads that degraded since the last one. No SQL or parameters are logged.
 """
 
 import logging
+import threading
 
 import pytest
 
@@ -63,3 +64,30 @@ def test_pool_exhaustion_count_is_per_database(tmp_path, monkeypatch, caplog):
         b.close()
     warnings = [r for r in caplog.records if "read pool at capacity" in r.getMessage()]
     assert len(warnings) == 2  # one per database, the repeat on `a` suppressed
+
+
+def _refuse_by(limit, monkeypatch, db):
+    """Make exactly one of the three limits refuse *db* its next read connection."""
+    monkeypatch.setattr(db, "_wal_active", True)
+    if limit == "fds":
+        monkeypatch.setattr(hermes_state_readpool, "_fd_headroom_ok", lambda **kwargs: False)
+        return
+    monkeypatch.setattr(hermes_state_readpool, "_fd_headroom_ok", lambda **kwargs: True)
+    if limit == "file":
+        monkeypatch.setattr(db._read_budget, "permits", threading.Semaphore(0))
+    else:
+        monkeypatch.setattr(hermes_state_readpool, "_process_read_permits", threading.Semaphore(0))
+
+
+@pytest.mark.parametrize("limit,named", [
+    ("file", "(8 readers for this database file)"),
+    ("process", "(24 readers across all databases in this process)"),
+    ("fds", "(fewer than 64 spare file descriptors under a limit of "),
+])
+def test_pool_exhaustion_warning_names_the_limit_that_refused(db, monkeypatch, caplog, limit, named):
+    getattr(hermes_state_readpool, "_pool_exhaustion_warned_at", {}).clear()
+    _refuse_by(limit, monkeypatch, db)
+    with caplog.at_level(logging.WARNING, logger="hermes_state"):
+        assert db._get_read_conn() is None
+    [warning] = [r.getMessage() for r in caplog.records if "read pool at capacity" in r.getMessage()]
+    assert named in warning
