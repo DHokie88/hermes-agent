@@ -13,6 +13,8 @@ import pytest
 try:
     from hypothesis import given, settings, strategies as st
 except ModuleNotFoundError as missing:  # only the generated-turns test needs it: that one skips, the rest run
+    if missing.name != "hypothesis":
+        raise
     from types import SimpleNamespace
 
     _skip = pytest.mark.skip(reason=f"needs hypothesis (dev dependency group): {missing}")
