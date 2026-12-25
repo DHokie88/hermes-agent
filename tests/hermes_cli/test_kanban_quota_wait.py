@@ -200,3 +200,38 @@ def test_disabled_cooldown_also_disables_the_provider_time(kanban_home, monkeypa
     with kbc.connect() as conn:
         tid = _rate_limited_card(conn, ended_at=now - 10, metadata={"retry_until": now + 3600})
         assert kbd.check_respawn_guard(conn, tid) is None
+
+
+def test_short_provider_time_never_undercuts_the_fixed_cooldown(kanban_home):
+    """The fixed cooldown also spaces the tries the consecutive-rate-limit hold counts."""
+    now = int(time.time())
+    with kbc.connect() as conn:
+        tid = _rate_limited_card(conn, ended_at=now - 60, metadata={"retry_until": now - 30})
+        assert kbd.check_respawn_guard(conn, tid) == "rate_limit_cooldown"
+        assert kbg.rate_limit_hold_until(conn, tid) == now - 60 + COOLDOWN
+
+
+@pytest.mark.parametrize("reason, resets_in, expected", [
+    ("rate_limit", 3360, 3360), ("billing", 3360, 3360), ("rate_limit", -5, None), ("rate_limit", None, None),
+    ("rate_limit", float("nan"), None), ("rate_limit", float("inf"), None), ("auth", 3360, None),
+])
+def test_turn_that_ends_on_a_quota_wall_books_the_reset_it_names(kanban_home, monkeypatch, reason, resets_in, expected):
+    """A 429 inside a run (Claude) comes back as a failed result, not as an AuthError."""
+    from types import SimpleNamespace
+    from gateway import session_kanban
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="quota", assignee="a")
+        task = kb.claim_task(conn, tid)
+    context = {"db": str(kb.kanban_db_path()), "task_id": tid, "run_id": task.current_run_id,
+               "claim_lock": task.claim_lock}
+    result = {"failed": True, "failure_reason": reason, "final_response": "limit",
+              "failure_resets_at": None if resets_in is None else time.time() + resets_in}
+    monkeypatch.setattr(session_kanban, "_run_task_turns", lambda *_a: result)
+    session_kanban.run_worker_turns(SimpleNamespace(), {"policy": {"kanban_json": json.dumps(context)}}, [])
+    with kbc.connect() as conn:
+        booked = json.loads(conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='worker_result'", (tid,)).fetchone()["payload"])
+    if expected is None:
+        assert "retry_after" not in booked
+    else:
+        assert abs(booked["retry_after"] - expected) <= 5

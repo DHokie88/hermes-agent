@@ -309,12 +309,13 @@ def _run_worker_turns(agent, frame, history):
                                           **persist, **display,
                                           **({'task_id': task_id} if task_id else {}),
                                           **({'turn_author': author} if author is not None else {}))
-    from hermes_cli.turn_exit import credential_failure_flags, credential_retry_after, turn_exit_code
+    from hermes_cli.turn_exit import credential_failure_flags, credential_retry_after, result_retry_after, turn_exit_code
     code, last_output, steer = 1, '', None
     retry_after = None
     try:
         result = _run_task_turns(agent, frame, history, context)
         code = turn_exit_code(result, kanban_worker=True)
+        retry_after = result_retry_after(result)
         if isinstance(result, dict):
             # Redact before the tail cut: a cut through a PEM header or a token prefix
             # leaves a body the redactor no longer recognises.

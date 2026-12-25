@@ -79,6 +79,18 @@ def credential_retry_after(exc) -> Optional[int]:
     return None
 
 
+def result_retry_after(result) -> Optional[int]:
+    """Whole seconds until the reset a failed turn's result names (``failure_resets_at``), else None."""
+    import math
+    import time
+    if not isinstance(result, dict) or result.get("failure_reason") not in RATE_LIMIT_REASONS:
+        return None
+    resets_at = result.get("failure_resets_at")
+    if isinstance(resets_at, bool) or not isinstance(resets_at, (int, float)) or not math.isfinite(resets_at):
+        return None
+    return max(0, math.ceil(resets_at - time.time())) or None
+
+
 def credential_failure_flags(exc) -> dict:
     """``turn_exit_code`` credential kwargs for an exception raised before any turn result exists.
 

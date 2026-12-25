@@ -208,8 +208,8 @@ def rate_limit_hold_until(conn: sqlite3.Connection, task_id: str,
     """Epoch second until which a ``rate_limited`` run holds its card, else None.
 
     Only a usable ``retry_until`` in the run's metadata counts (a number after the run ended);
-    None keeps the fixed rate-limit cooldown. The hold is capped at
-    ``DEFAULT_RATE_LIMIT_RETRY_CAP_SECONDS`` after the run ended."""
+    None keeps the fixed rate-limit cooldown. The hold lasts at
+    least the fixed cooldown and at most ``DEFAULT_RATE_LIMIT_RETRY_CAP_SECONDS`` after the run ended."""
     if run is None:
         run = conn.execute(
             "SELECT id, profile, outcome, ended_at, metadata, error FROM task_runs "
@@ -225,7 +225,9 @@ def rate_limit_hold_until(conn: sqlite3.Connection, task_id: str,
         return None
     if not math.isfinite(until) or until <= ended_at:
         return None
-    return int(min(until, ended_at + DEFAULT_RATE_LIMIT_RETRY_CAP_SECONDS))
+    # Never shorter than the fixed cooldown: it also spaces the tries the consecutive limit counts.
+    return int(max(ended_at + _kb._resolve_rate_limit_cooldown_seconds(),
+                   min(until, ended_at + DEFAULT_RATE_LIMIT_RETRY_CAP_SECONDS)))
 
 
 def _unblocked_since(conn: sqlite3.Connection, task_id: str, ended_at: Any) -> bool:
