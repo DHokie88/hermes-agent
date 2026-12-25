@@ -57,7 +57,12 @@ class _ScopeInvalidatedError(RuntimeError):
 
 async def prepare_profile_scope(profile_home: Path, *, fresh: bool = False) -> tuple:
     """``(secrets, terminal policy, scope generation)`` for *profile_home*, read in a worker thread
-    (#144883) unless the enclosing body already prepared it (and *fresh* is False)."""
+    (#144883) unless the enclosing body already prepared it (and *fresh* is False).
+
+    The generation counts every profile's writes, so a busy gateway can move it during each attempt.
+    That is no failure of this read: the last one is returned under the generation it began with (as
+    ``session_ingress._execution_scope`` does), so its record is already retired and re-entries read the
+    files. Raising here would lose the user's message. Only *fresh*, which publishes a snapshot, raises."""
     from gateway.run import _load_profile_secret_scope, _profile_runtime_scope
     from gateway.run_profile_scope import prepare_profile_runtime_scope
     for _attempt in range(2):
@@ -72,11 +77,15 @@ async def prepare_profile_scope(profile_home: Path, *, fresh: bool = False) -> t
             prepare_profile_runtime_scope, Path(profile_home), _load_profile_secret_scope, _profile_runtime_scope)
         with _LAST_LOCK:
             if _LAST_EPOCH.get(key, 0) != epoch:
-                raise _ScopeInvalidatedError(f"profile scope for {profile_home} was invalidated during preparation")
+                invalidated = True  # a refresh of this home failed meanwhile: only a new read counts
+                continue
+            invalidated = False
             if scope_generation() == generation:
                 _LAST_PREPARED[key] = prepared
                 return (*prepared, generation)
-    raise _ScopeInvalidatedError(f"profile scope generation for {profile_home} changed during preparation")
+    if fresh or invalidated:
+        raise _ScopeInvalidatedError(f"profile scope for {profile_home} was invalidated during preparation")
+    return (*prepared, generation)
 
 
 def _last_prepared(profile_home: Path) -> Optional[tuple]:

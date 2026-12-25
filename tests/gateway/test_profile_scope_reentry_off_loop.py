@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_cli.profile_env import invalidate_env_file_cache
+from agent.prepared_scopes import prepared_for
 from agent.secret_scope import get_secret
 from gateway.run import _async_profile_runtime_scope, _profile_runtime_scope
 
@@ -204,3 +205,43 @@ async def test_fresh_prefetch_observes_external_env_edit_off_loop(profile_home):
 
     assert value == "externally-revoked"
     assert opens == [], f"the event loop read profile files during fresh prefetch reentry: {opens}"
+
+
+@pytest.mark.asyncio
+async def test_a_turn_survives_other_profiles_writing_during_every_preparation(profile_home, monkeypatch):
+    """The write generation is process-wide: a neighbour's ``.env`` write during each attempt must not
+    fail this profile's turn (its message was lost), and must not leave a record older than the write."""
+    from gateway import profile_scope_prefetch, run_profile_scope
+    real, reads = run_profile_scope.prepare_profile_runtime_scope, []
+
+    def busy_neighbour(*args, **kwargs):
+        prepared = real(*args, **kwargs)
+        reads.append(1)
+        invalidate_env_file_cache(profile_home.parent / "neighbour" / ".env")
+        return prepared
+
+    monkeypatch.setattr(run_profile_scope, "prepare_profile_runtime_scope", busy_neighbour)
+    async with _async_profile_runtime_scope(profile_home):
+        assert _reenter(profile_home) == "coder-secret"
+        assert prepared_for(profile_home) is None  # retired: re-entries read the files
+    assert reads
+    with pytest.raises(profile_scope_prefetch._ScopeInvalidatedError):
+        await profile_scope_prefetch.prepare_profile_scope(profile_home, fresh=True)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_reads_again_after_a_failed_refresh_of_its_home(profile_home, monkeypatch):
+    from gateway import profile_scope_prefetch, run_profile_scope
+    real, reads = run_profile_scope.prepare_profile_runtime_scope, []
+
+    def refresh_fails_once(*args, **kwargs):
+        prepared = real(*args, **kwargs)
+        reads.append(1)
+        if len(reads) == 1:
+            profile_scope_prefetch._clear_last_prepared(profile_home)
+        return prepared
+
+    monkeypatch.setattr(run_profile_scope, "prepare_profile_runtime_scope", refresh_fails_once)
+    async with _async_profile_runtime_scope(profile_home):
+        assert _reenter(profile_home) == "coder-secret"
+    assert len(reads) == 2
