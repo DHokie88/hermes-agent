@@ -25,7 +25,7 @@ import threading
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from agent.prepared_scopes import prepared_for, remember_prepared, scope_generation
+from agent.prepared_scopes import live_record, prepared_for, remember_prepared, scope_generation
 from hermes_cli.write_generation import unwritten_since
 from hermes_cli.config_backend import ConfigBackendUnavailable
 from hermes_constants import hermes_home_key
@@ -67,16 +67,20 @@ async def prepare_profile_scope(profile_home: Path, *, fresh: bool = False) -> t
     snapshot, or when a failed refresh of this home invalidated the last attempt."""
     from gateway.run import _load_profile_secret_scope, _profile_runtime_scope
     from gateway.run_profile_scope import prepare_profile_runtime_scope
-    for _attempt in range(2):
+
+    def load() -> tuple:  # in the worker: the generation stats the home's files, and is taken before they are read
         generation = scope_generation(profile_home)
-        prepared = None if fresh else prepared_for(profile_home)
-        if prepared is not None:
-            return (*prepared, generation)
+        return generation, prepare_profile_runtime_scope(
+            Path(profile_home), _load_profile_secret_scope, _profile_runtime_scope)
+
+    for _attempt in range(2):
+        record = None if fresh else live_record(profile_home)
+        if record is not None:
+            return (*record[0], record[1])
         key = hermes_home_key(profile_home)
         with _LAST_LOCK:
             epoch = _LAST_EPOCH.get(key, 0)
-        prepared = await asyncio.to_thread(
-            prepare_profile_runtime_scope, Path(profile_home), _load_profile_secret_scope, _profile_runtime_scope)
+        generation, prepared = await asyncio.to_thread(load)
         with _LAST_LOCK:
             if _LAST_EPOCH.get(key, 0) != epoch:
                 invalidated = True  # a refresh of this home failed meanwhile: only a new read counts
@@ -274,7 +278,7 @@ async def prefetched_profile_scopes(profile_homes: Iterable[Any], *, launch: boo
                 _clear_last_prepared(home)
                 logger.debug("Off-loop scope preparation for %s failed; the body binds it inline", home, exc_info=True)
                 if fresh:  # nor may the record this re-read replaces answer for it instead
-                    stack.enter_context(remember_prepared(home, None, scope_generation(home)))
+                    stack.enter_context(remember_prepared(home, None, (None, (0, 0))))
                 continue
             stack.enter_context(remember_prepared(home, (secrets, terminal), generation))
         launch_scope: Optional[tuple] = None

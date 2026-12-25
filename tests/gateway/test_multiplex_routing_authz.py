@@ -86,8 +86,10 @@ async def test_a_removed_sender_is_refused_at_the_next_check_inside_a_prepared_b
             save_env_value("PROBE_WRITTEN", "1")
         assert prepared_for(team_b) is not None
         assert mux.runner._is_user_authorized_for_source(source) is True
-        with _profile_runtime_scope(team_b):
-            remove_env_value("TELEGRAM_ALLOWED_USERS")
+        def remove():  # another activity: not through this body's own secret mapping
+            with _profile_runtime_scope(team_b):
+                remove_env_value("TELEGRAM_ALLOWED_USERS")
+        await asyncio.to_thread(remove)
         assert mux.runner._is_user_authorized_for_source(source) is False
 
 

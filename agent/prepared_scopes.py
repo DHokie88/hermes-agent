@@ -62,6 +62,12 @@ def prepared_for(home: Path | str, kind: ScopeKind = "profile") -> Optional[tupl
     such as a long-lived drain, copies the context but is a separate activity that reads afresh),
     when nothing was prepared for that home and kind, or when a Hermes ``.env`` or config writer ran
     since preparing began."""
+    record = live_record(home, kind)
+    return record[0] if record is not None else None
+
+
+def live_record(home: Path | str, kind: ScopeKind = "profile") -> Optional[tuple[tuple, Generation]]:
+    """:func:`prepared_for`'s answer with the generation it was built from. No file system call."""
     entries = _PREPARED.get()
     if not entries:
         return None
@@ -71,7 +77,7 @@ def prepared_for(home: Path | str, kind: ScopeKind = "profile") -> Optional[tupl
     key = (kind, hermes_home_key(home))
     for entry_key, entry_generation, owner, prepared in reversed(entries):
         if entry_key == key and owner is not None and owner() is task:
-            return prepared if unwritten_since(entry_generation) else None
+            return (prepared, entry_generation) if prepared is not None and unwritten_since(entry_generation) else None
     return None
 
 

@@ -7,7 +7,9 @@ the loop until the liveness watchdog exited the gateway with 75 (#153063).
 """
 import asyncio
 import contextvars
+import errno
 import gc
+import os
 import sys
 import threading
 import weakref
@@ -327,3 +329,49 @@ async def test_a_write_under_another_spelling_of_the_home_retires_the_prepared_s
         assert prepared_for(alias) is not None
         _set(served.coder)
         assert prepared_for(alias) is None
+
+
+def _made_again(homes) -> None:
+    homes.coder.rename(homes.root / "profiles" / "gone")
+    homes.coder.mkdir()
+    _save(homes.coder)
+
+
+def _published_from_staging(homes) -> None:
+    """As ``create_profile`` does it: the files are written in a staging tree, then renamed."""
+    homes.coder.rename(homes.root / "profiles" / "gone")
+    staging = homes.root / "profiles" / ".coder.staging-1"
+    staging.mkdir()
+    _set(staging)
+    staging.rename(homes.coder)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace", [_made_again, _published_from_staging])
+async def test_a_profile_made_again_at_the_same_path_retires_the_prepared_scope(served, replace):
+    async with _async_profile_runtime_scope(served.coder):
+        assert prepared_for(served.coder) is not None
+        await asyncio.to_thread(replace, served)
+        assert prepared_for(served.coder) is None
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.asyncio
+async def test_a_retired_scope_of_a_hard_linked_file_stays_retired(served, monkeypatch):
+    """The second write replaces the file, so the link breaks; the first one still changed ``coder``'s file."""
+    shared, real = served.neighbour / ".env", os.replace
+    (served.coder / ".env").unlink()
+    os.link(shared, served.coder / ".env")
+
+    def busy(src, dst, **kwargs):  # a bind mount: atomic_replace then writes into the existing file
+        if str(dst) == str(shared):
+            raise OSError(errno.EBUSY, "busy")
+        return real(src, dst, **kwargs)
+
+    async with _async_profile_runtime_scope(served.coder):
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "replace", busy)
+            _save(served.neighbour)
+        assert prepared_for(served.coder) is None
+        _save(served.neighbour)
+        assert prepared_for(served.coder) is None

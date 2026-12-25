@@ -30,7 +30,8 @@ def _identities(path: str) -> list[tuple]:
     """The keys *path* is known by, symlinks followed. ``OSError`` when its directory cannot be read."""
     real = os.path.realpath(path)
     parent = os.stat(os.path.dirname(real))
-    keys: list[tuple] = [(parent.st_dev, parent.st_ino, os.path.basename(real).casefold())]
+    # The path too: a profile deleted or renamed and made again is a new directory at the same path.
+    keys: list[tuple] = [(parent.st_dev, parent.st_ino, os.path.basename(real).casefold()), (os.path.normcase(real),)]
     try:
         own = os.stat(real)
     except FileNotFoundError:
@@ -47,10 +48,19 @@ def _private_keys(path: str | os.PathLike[str]) -> Optional[list[tuple]]:
     root = os.path.abspath(get_default_hermes_root())
     if name not in (".env", "config.yaml") or profiles != os.path.join(root, "profiles"):
         return None
+    if profile.startswith("."):  # a staging tree, published under a profile's name by a rename
+        return None
     if os.path.realpath(written) != os.path.join(os.path.realpath(root), "profiles", profile, name):
         return None
     launch = {os.path.realpath(get_process_hermes_home()), os.path.realpath(get_routing_process_hermes_home())}
     if os.path.realpath(home) in launch:  # its values are in the process environment every home sees
+        return None
+    try:
+        if os.stat(written).st_nlink > 1:  # another home may hold the same file
+            return None
+    except FileNotFoundError:
+        pass
+    except OSError:
         return None
     try:
         return _identities(written)
@@ -69,7 +79,7 @@ def note_write(path: str | os.PathLike[str] | None) -> None:
         else:  # an atomic write makes a new file: forget the one it replaced, or the table only grows
             if (replaced := _own.pop(keys[0], None)) is not None:
                 _files.pop(replaced, None)
-            _own.update((keys[0], own) for own in keys[1:])
+            _own.update((keys[0], own) for own in keys[2:])
             _files.update(dict.fromkeys(keys, _latest))
 
 
