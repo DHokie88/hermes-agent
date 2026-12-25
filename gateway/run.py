@@ -4263,6 +4263,7 @@ async def _shutdown_mcp_servers_nonblocking(timeout: float = 5.0, config: Any = 
     def _do() -> None:
         from tools.mcp.runtime import shutdown_mcp_servers
         workers = [
+            # health: allow HX012 -- fresh context per profile pass (its own scope, not the caller's)
             threading.Thread(target=Context().run, args=(_profile_pass, name, home),
                              name=f"mcp-shutdown-{name}", daemon=True)
             for name, home in profile_homes
@@ -4282,6 +4283,7 @@ async def _shutdown_mcp_servers_nonblocking(timeout: float = 5.0, config: Any = 
         except Exception:
             logger.debug("MCP shutdown raised", exc_info=True)
 
+    # health: allow HX012 -- a FRESH context on purpose: spawn_context_thread would inherit the caller's profile scope
     thread = threading.Thread(target=Context().run, args=(_do,), name="mcp-shutdown", daemon=True)
     thread.start()
     done = await _await_thread_exit(thread, timeout=timeout)

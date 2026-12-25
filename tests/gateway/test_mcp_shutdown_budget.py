@@ -8,6 +8,7 @@ loop, never ran in time.
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import threading
 import time
@@ -47,7 +48,7 @@ async def test_thirty_profiles_one_stuck_server_ends_in_budget_and_last_pass_run
         if scope is not None and scope.endswith("p00"):
             release.wait(30)  # one server that never closes within any pass
         else:
-            time.sleep(CLOSE_COST)  # a normal server's close costs its process exit
+            release.wait(CLOSE_COST)  # a normal server's close costs its process exit
         with lock:
             calls.append({"scope": scope, "timeout": timeout, "start": start, "end": time.monotonic()})
 
@@ -122,6 +123,6 @@ async def test_no_mcp_child_survives_the_stop(tmp_path, monkeypatch):
         deadline = time.monotonic() + 5.0
         left = children()
         while left and time.monotonic() < deadline:
-            time.sleep(0.1)
+            await asyncio.sleep(0.1)
             left = children()
     assert left == [], f"MCP children left after the stop: {left}"

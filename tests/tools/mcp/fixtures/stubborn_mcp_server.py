@@ -9,7 +9,6 @@ import os
 import signal
 import sys
 import threading
-import time
 
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
@@ -22,13 +21,12 @@ def _pump() -> None:
         if not chunk:
             break  # the client closed stdin: do not forward the EOF
         os.write(_write_fd, chunk)
-    while True:
-        time.sleep(3600)
+    threading.Event().wait()  # never returns: the server never sees EOF
 
 
 threading.Thread(target=_pump, daemon=True).start()
 sys.stdin = os.fdopen(_read_fd, "r", closefd=False)
 
-from tests.tools.mcp.fixtures.fake_mcp_server import build_stdio_server  # noqa: E402
+from tests.tools.mcp.fixtures.fake_mcp_server import build_stdio_server
 
 build_stdio_server().run(transport="stdio")
