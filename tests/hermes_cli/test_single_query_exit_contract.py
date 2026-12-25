@@ -13,7 +13,11 @@ from types import SimpleNamespace
 import pytest
 
 import cli
-from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE, KANBAN_TERMINAL_PROVIDER_EXIT_CODE
+from hermes_cli.kanban_db import (
+    KANBAN_RATE_LIMIT_EXIT_CODE,
+    KANBAN_TERMINAL_PROVIDER_EXIT_CODE,
+    KANBAN_TRANSPORT_FAILURE_EXIT_CODE,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -45,12 +49,24 @@ def _run_non_quiet(monkeypatch, turn_result):
 
 
 @pytest.mark.parametrize(
-    "reason", ["rate_limit", "upstream_rate_limit", "billing", "overloaded", "server_error", "timeout"]
+    "reason", ["rate_limit", "upstream_rate_limit", "billing", "overloaded", "server_error"]
 )
-def test_dispatcher_spawned_worker_signals_a_provider_outage_not_a_protocol_violation(monkeypatch, reason):
+def test_dispatcher_spawned_worker_signals_a_quota_wall_not_a_protocol_violation(monkeypatch, reason):
+    """Genuine provider quota walls (the provider answered and said slow down / out of
+    credits) exit KANBAN_RATE_LIMIT_EXIT_CODE: they do not spend the retry budget."""
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_abc123")
     code = _run_non_quiet(monkeypatch, {"failed": True, "failure_reason": reason})
     assert code == KANBAN_RATE_LIMIT_EXIT_CODE
+
+
+@pytest.mark.parametrize("reason", ["timeout"])
+def test_dispatcher_spawned_worker_signals_a_transport_failure_not_a_quota_wall(monkeypatch, reason):
+    """Transport failures (endpoint unreachable / no answer) exit
+    KANBAN_TRANSPORT_FAILURE_EXIT_CODE so the dispatcher counts them toward the failure
+    breaker instead of retrying forever as quota walls (345f1570d6b, AC1)."""
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_abc123")
+    code = _run_non_quiet(monkeypatch, {"failed": True, "failure_reason": reason})
+    assert code == KANBAN_TRANSPORT_FAILURE_EXIT_CODE
 
 
 @pytest.mark.parametrize(

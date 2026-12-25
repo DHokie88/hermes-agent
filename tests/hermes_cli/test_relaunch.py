@@ -79,6 +79,18 @@ class TestBuildRelaunchArgv:
         assert "--tui" not in argv
         assert argv == ["/usr/bin/hermes", "--resume", "abc"]
 
+    def test_profile_short_flag_is_inherited_when_present(self, monkeypatch):
+        """-p/--profile carry inherit_on_relaunch: when present in the source argv
+        they (with their value) survive into the relaunch argv."""
+        monkeypatch.setattr(relaunch_mod, "resolve_hermes_bin", lambda: "/usr/bin/hermes")
+        argv = relaunch_mod.build_relaunch_argv(
+            ["--resume", "abc"], original_argv=["-p", "work", "chat"]
+        )
+        assert "-p" in argv
+        assert "work" in argv
+        # The subcommand is dropped, as always
+        assert "chat" not in argv
+
 
 class TestRelaunch:
     def test_calls_execvp(self, monkeypatch):
@@ -91,8 +103,13 @@ class TestRelaunch:
         monkeypatch.setattr(relaunch_mod.os, "execvp", fake_execvp)
         monkeypatch.setattr(relaunch_mod, "resolve_hermes_bin", lambda: "/usr/bin/hermes")
 
+        # Freeze the inherited-argv source: relaunch() preserves inherit_on_relaunch
+        # flags from the LIVE sys.argv, so under a pytest runner invoked with its own
+        # "-p no:cacheprovider" the runner's flags would leak into the child argv
+        # (-p is a hermes profile flag). Pinning original_argv keeps this test about
+        # the execvp call itself.
         with pytest.raises(SystemExit):
-            relaunch_mod.relaunch(["--resume", "abc"])
+            relaunch_mod.relaunch(["--resume", "abc"], original_argv=[])
 
         assert calls == [("/usr/bin/hermes", ["/usr/bin/hermes", "--resume", "abc"])]
 
