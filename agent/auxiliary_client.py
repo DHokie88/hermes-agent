@@ -3993,7 +3993,7 @@ def _try_payment_fallback(
             continue
         client, model = try_fn()
         if (client is not None and not _is_provider_unhealthy(label, candidate_base_url, model)
-                and (task != "vision" or known_to_accept_images(label, model or ""))
+                and (task != "vision" or known_to_accept_images(getattr(client, "_hermes_aux_backend_provider", "") or label.removeprefix("local/"), model or ""))
                 and _fallback_lane(client, model, label) not in skip_lanes):
             logger.info("Auxiliary %s: %s on %s — falling back to %s (%s)",
                         task or "call", reason, failed_provider, label, model or "default")
