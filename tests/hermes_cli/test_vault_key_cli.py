@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import argparse
 
-import keyring
 import pytest
+
+keyring = pytest.importorskip("keyring", reason="needs the keychain extra")
+
 from keyring.backend import KeyringBackend
 from keyring.backends import fail
 
