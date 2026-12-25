@@ -4241,26 +4241,48 @@ async def _shutdown_mcp_servers_nonblocking(timeout: float = 5.0, config: Any = 
 
     profile_homes = (
         _multiplex_profile_homes(config) if getattr(config, "multiplex_profiles", False) else [])
-    pass_timeout = max(1.0, timeout / (len(profile_homes) + 1))
+    # The trailing wildcard pass keeps a reserve of the budget, so it always runs. The
+    # per-profile passes run CONCURRENTLY, one thread each: a stdio close costs the server's
+    # process exit (~0.4s measured per server), so serial passes summed to ~12s for 30 profiles
+    # and blew the 5s budget before the wildcard pass started.
+    reserve = min(1.0, timeout / 2)
+    profile_budget = max(0.0, timeout - reserve)
+
+    def _profile_pass(profile_name: str, profile_home: Path) -> None:
+        from tools.mcp.runtime import shutdown_mcp_servers
+        from tools.mcp.models import current_registry_scope
+        try:
+            with _profile_runtime_scope(Path(profile_home), hydrate_secrets=False):
+                shutdown_mcp_servers(scope=current_registry_scope(), timeout=profile_budget)
+        except Exception:
+            logger.debug("MCP shutdown raised for profile '%s'", profile_name, exc_info=True)
+
+    all_profiles_done = threading.Event()
 
     def _do() -> None:
         from tools.mcp.runtime import shutdown_mcp_servers
-        from tools.mcp.models import current_registry_scope
-        for profile_name, profile_home in profile_homes:
-            try:
-                with _profile_runtime_scope(Path(profile_home), hydrate_secrets=False):
-                    shutdown_mcp_servers(scope=current_registry_scope(), timeout=pass_timeout)
-            except Exception:
-                logger.debug("MCP shutdown raised for profile '%s'", profile_name, exc_info=True)
+        workers = [
+            threading.Thread(target=Context().run, args=(_profile_pass, name, home),
+                             name=f"mcp-shutdown-{name}", daemon=True)
+            for name, home in profile_homes
+        ]
+        for worker in workers:
+            worker.start()
+        deadline = time.monotonic() + profile_budget
+        for worker in workers:
+            worker.join(max(0.0, deadline - time.monotonic()))
+        if not any(worker.is_alive() for worker in workers):
+            all_profiles_done.set()  # a wedged profile pass is still a miss, not a success
         try:
             with launch_profile_scope_if_multiplexed():
-                shutdown_mcp_servers(timeout=pass_timeout)
+                shutdown_mcp_servers(timeout=reserve)
         except Exception:
             logger.debug("MCP shutdown raised", exc_info=True)
 
     thread = threading.Thread(target=Context().run, args=(_do,), name="mcp-shutdown", daemon=True)
     thread.start()
     done = await _await_thread_exit(thread, timeout=timeout)
+    done = done and all_profiles_done.is_set()
     if not done:
         logger.warning(
             "MCP shutdown did not finish within %.1fs; continuing gateway "

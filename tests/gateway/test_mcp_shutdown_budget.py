@@ -1,0 +1,127 @@
+"""Gateway MCP teardown stays inside its budget with many profiles (see t_4d0b3322).
+
+Measured on 5b2838f0a2a: each per-profile pass costs the close of that profile's stdio server
+(about 0.4s, the server's process exit), and the passes ran one after another, so 30 profiles
+took ~12s against a 5s budget. The trailing wildcard pass, the only one that stops the shared
+loop, never ran in time.
+"""
+
+from __future__ import annotations
+
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+import gateway.run as gateway_run
+from tests.tools.mcp.fixtures import reset_mcp_state
+
+REPO = Path(__file__).resolve().parents[2]
+STUBBORN = REPO / "tests" / "tools" / "mcp" / "fixtures" / "stubborn_mcp_server.py"
+CLOSE_COST = 0.4  # measured: one stdio server's close, about its process exit
+
+
+def _profile_homes(root: Path, n: int) -> list[tuple[str, Path]]:
+    homes = []
+    for i in range(n):
+        home = root / "profiles" / f"p{i:02d}"
+        home.mkdir(parents=True)
+        homes.append((f"p{i:02d}", home))
+    return homes
+
+
+@pytest.mark.asyncio
+async def test_thirty_profiles_one_stuck_server_ends_in_budget_and_last_pass_runs(tmp_path, monkeypatch):
+    homes = _profile_homes(tmp_path, 30)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "launch"))
+    calls: list[dict] = []
+    release = threading.Event()
+    lock = threading.Lock()
+
+    def fake_shutdown(*, scope=None, names=None, timeout=15.0):
+        start = time.monotonic()
+        if scope is not None and scope.endswith("p00"):
+            release.wait(30)  # one server that never closes within any pass
+        else:
+            time.sleep(CLOSE_COST)  # a normal server's close costs its process exit
+        with lock:
+            calls.append({"scope": scope, "timeout": timeout, "start": start, "end": time.monotonic()})
+
+    config = SimpleNamespace(multiplex_profiles=True, _runtime_profile_homes=homes)
+    budget = 5.0
+    try:
+        with reset_mcp_state(), patch("tools.mcp.runtime.shutdown_mcp_servers", fake_shutdown):
+            t0 = time.monotonic()
+            done = await gateway_run._shutdown_mcp_servers_nonblocking(timeout=budget, config=config)
+            elapsed = time.monotonic() - t0
+    finally:
+        release.set()
+
+    assert elapsed <= budget + 0.5, f"teardown took {elapsed:.2f}s against a {budget}s budget"
+    assert done is False  # the stuck server is reported, not hidden
+    trailing = [c for c in calls if c["scope"] is None]
+    assert trailing, "the trailing wildcard pass never ran"
+    assert trailing[-1]["start"] - t0 < budget  # it started inside the budget
+    # every other profile's server was closed under its own scope
+    closed_scopes = {c["scope"] for c in calls if c["scope"] is not None}
+    assert len(closed_scopes) >= 29, f"only {len(closed_scopes)} profiles were visited"
+
+
+@pytest.mark.asyncio
+async def test_no_mcp_child_survives_the_stop(tmp_path, monkeypatch):
+    """Real stdio children: one closes cleanly, one ignores close. After the stop none is left."""
+    import json
+    import os
+
+    from tools.mcp.manager import discover_mcp_tools
+
+    launch = tmp_path / "launch"
+    launch.mkdir()
+    marker_env = {"PYTHONPATH": str(REPO)}
+    fast = {"command": sys.executable, "args": ["-m", "tests.tools.mcp.fixtures.fake_mcp_server"],
+            "cwd": str(REPO), "env": dict(marker_env), "trust": "full"}
+    stuck = {"command": sys.executable, "args": [str(STUBBORN), str(tmp_path)],  # tmp_path marks it
+             "cwd": str(REPO), "env": dict(marker_env), "trust": "full"}
+    homes = _profile_homes(tmp_path, 2)
+    (homes[0][1] / "config.yaml").write_text(json.dumps({"mcp_servers": {"fast": fast}}), encoding="utf-8")
+    (homes[1][1] / "config.yaml").write_text(json.dumps({"mcp_servers": {"stuck": stuck}}), encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(launch))
+    from gateway.run import _profile_runtime_scope
+
+    with reset_mcp_state():
+        for _name, home in homes:
+            with _profile_runtime_scope(home, hydrate_secrets=False):
+                discover_mcp_tools()
+        config = SimpleNamespace(multiplex_profiles=True, _runtime_profile_homes=homes)
+
+        def children() -> list[int]:
+            found = []
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    cmd = (entry / "cmdline").read_bytes().replace(b"\0", b" ")
+                except OSError:
+                    continue
+                if b"fake_mcp_server" in cmd or b"stubborn_mcp_server" in cmd:
+                    try:
+                        env = (entry / "environ").read_bytes()
+                    except OSError:
+                        env = b""
+                    if str(tmp_path).encode() in cmd or str(tmp_path).encode() in env:
+                        found.append(int(entry.name))
+            return found
+
+        before = children()
+        assert len(before) >= 2, f"expected both real servers running, saw {before}"
+        await gateway_run._shutdown_mcp_servers_nonblocking(timeout=5.0, config=config)
+        deadline = time.monotonic() + 5.0
+        left = children()
+        while left and time.monotonic() < deadline:
+            time.sleep(0.1)
+            left = children()
+    assert left == [], f"MCP children left after the stop: {left}"
