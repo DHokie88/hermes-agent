@@ -82,6 +82,27 @@ def test_client_that_left_ends_the_loop_without_an_error(monkeypatch, caplog):
     assert torn_down
 
 
+def test_client_that_left_before_the_ready_frame_is_not_an_error(monkeypatch, caplog):
+    # Only the accept goes out; the ready frame finds the peer gone.
+    _, errors, closed, torn_down = _run(monkeypatch, caplog, _push_event, peer_gone_after=1)
+
+    assert errors == []
+    assert "reason=client_left" in closed
+    assert torn_down
+
+
+class _BrokenReadySend(WebSocket):
+    async def send_text(self, data):
+        raise RuntimeError("send broke on our side")
+
+
+def test_ready_frame_that_fails_on_our_side_is_still_an_error(monkeypatch, caplog):
+    _, errors, closed, _ = _run(monkeypatch, caplog, _push_event, socket=_BrokenReadySend)
+
+    assert [e for e in errors if e.startswith("ws ready frame send failed")]
+    assert "reason=ready_send_failed" in closed
+
+
 async def _close_ourselves(ws, _transport):
     await ws.close()
 

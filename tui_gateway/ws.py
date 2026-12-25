@@ -1073,8 +1073,11 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
         # desktop app and web dashboard reach the agent via this sidecar, not entry.main()).
         _start_backend_liveness()
         if not ready_ok:
-            lanes.disconnect_reason = "ready_send_failed"
             lanes.send_failures += 1
+            if transport.peer_gone:  # it left between accept and the ready frame: not a server fault
+                lanes.disconnect_reason = "client_left"
+                return
+            lanes.disconnect_reason = "ready_send_failed"
             _log.error("ws ready frame send failed peer=%s", peer)
             return
 
