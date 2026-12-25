@@ -561,7 +561,10 @@ def _default_workers() -> int:
 def run_host(stdin: Any = None, stdout: Any = None) -> None:
     os.environ["HERMES_COMPUTE_HOST_CHILD"] = "1"
     # JSONL framing is byte-oriented; avoid text-stream read-ahead on Windows pipes.
-    stdin = stdin if stdin is not None else getattr(sys.stdin, "buffer", sys.stdin)
+    # A private reader, not ``sys.stdin.buffer``: the control reader blocks inside it with its lock
+    # held, and interpreter exit closes ``sys.stdin``, so SIGTERM would abort on that lock.
+    if stdin is None:
+        stdin = open(sys.stdin.fileno(), "rb", closefd=False)
     host = ComputeHost(stdout=stdout or sys.stdout)
     shutting_down = threading.Event()
     # No client is connected to this process: session-less broadcasts (``broadcast_plugin_event``

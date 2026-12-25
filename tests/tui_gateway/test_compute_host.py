@@ -38,6 +38,28 @@ def _read_json_line(out: queue.Queue[dict], timeout: float = 2.0) -> dict:
 
 
 @pytest.mark.platforms("linux")
+def test_sigterm_with_an_open_control_pipe_exits_cleanly():
+    """The parent holds stdin open while it terminates the host: the blocked control reader must
+    not turn interpreter exit into a fatal abort (SIGABRT plus a core dump)."""
+    from tui_gateway.host_supervisor import _HELLO_TIMEOUT_SECS
+
+    repo = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo) + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "tui_gateway.compute_host"], cwd=str(repo), env=env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    try:
+        assert _read_json_line(_stdout_queue(proc), timeout=_HELLO_TIMEOUT_SECS)["type"] == "hello"
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=15) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+@pytest.mark.platforms("linux")
 def test_compute_host_line_json_hello_and_shutdown():
     repo = Path(__file__).resolve().parents[2]
     env = dict(os.environ)
