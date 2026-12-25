@@ -119,6 +119,7 @@ def test_respawn_guard_cleared_stamp_lets_operator_retry(kanban_home):
         ("none", "rate_limit_cooldown"),
         ("other_profile", None),
         ("other_model", None),
+        ("other_provider", None),
         # The recovery flow of set_model_override: set while running, then retry.
         ("other_model_while_running", None),
         ("same_model_again", "rate_limit_cooldown"),
@@ -147,6 +148,8 @@ def test_rate_limit_cooldown_belongs_to_the_lane_that_hit_the_wall(kanban_home, 
             kb.assign_task(conn, tid, "b")
         elif change in ("other_model", "there_and_back"):
             kb.set_model_override(conn, tid, "m2", "p2")
+        elif change == "other_provider":
+            kb.set_model_override(conn, tid, "m1", "p2")
         if change in ("same_model_again", "there_and_back"):
             kb.set_model_override(conn, tid, "m1", "p1")
         assert kbd.check_respawn_guard(conn, tid) == expected
