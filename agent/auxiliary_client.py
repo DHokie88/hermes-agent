@@ -130,6 +130,7 @@ from agent.credential_pool import load_pool
 from agent.credential_pool_model_cooldowns import pool_failure_reason
 from agent.credential_pool_plugin import external_process_client_credentials, main_pool_row
 from agent.custom_entry_pool import builtin_pool_address, custom_header_name, entry_scoped_pool, pool_for_aux_provider, runtime_header_name
+from agent.image_routing import known_to_accept_images
 from agent.message_metadata import data_use_requirement, without_data_use
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, get_model_context_length, is_local_endpoint
 from tools.connectors.data_use import bind_session_data_use, session_data_use
@@ -3979,8 +3980,7 @@ def _try_payment_fallback(
     if main_provider and main_provider.lower() in skip:
         skip_labels.add(main_provider.lower())
     skip_chain_labels = {_normalize_chain_label(s) for s in skip_labels}
-    skip_backend = _failed_backend_skip(
-        failed_provider, None, failed_base_url=failed_base_url, failure_scope=failure_scope)
+    skip_backend = _failed_backend_skip(failed_provider, None, failed_base_url=failed_base_url, failure_scope=failure_scope)
     tried = []
     for label, try_fn in _get_provider_chain():
         candidate_base_url = _custom_health_base_url(label)
@@ -3993,6 +3993,7 @@ def _try_payment_fallback(
             continue
         client, model = try_fn()
         if (client is not None and not _is_provider_unhealthy(label, candidate_base_url, model)
+                and (task != "vision" or known_to_accept_images(label, model or ""))
                 and _fallback_lane(client, model, label) not in skip_lanes):
             logger.info("Auxiliary %s: %s on %s — falling back to %s (%s)",
                         task or "call", reason, failed_provider, label, model or "default")
@@ -4217,7 +4218,6 @@ def _try_main_fallback_chain(
     user's main fallback policy before the built-in discovery chain; read via ``get_fallback_chain`` so
     ``fallback_providers`` and legacy ``fallback_model`` keep the main agent's order."""
     try:
-        from agent.image_routing import known_to_accept_images
         from hermes_cli.config import load_config_readonly
         from hermes_cli.fallback_config import get_fallback_chain
         chain = get_fallback_chain(load_config_readonly())
