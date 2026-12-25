@@ -94,7 +94,7 @@ def test_provider_overflow_preflight_bypasses_rapid_refill_pause():
         return ([{"role": "user", "content": "summary"}], sys_msg)
 
     agent = SimpleNamespace(
-        compression_enabled=True, model="test-model", context_compressor=cc,
+        compression_enabled=True, model="test-model", context_compressor=cc, _wait_for_prepared_pass=False,
         _compress_context=_fake_compress, _emit_status=lambda _m: None,
         _interrupt_requested=False, _last_compression_skipped_due_to_lock=False,
         _last_compression_blocked_transiently=False, _last_compression_timed_out=False,

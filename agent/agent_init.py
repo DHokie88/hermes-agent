@@ -2087,7 +2087,7 @@ def init_agent(
     agent._reasoning_echo_flag = agent._read_reasoning_echo_from_config()
     agent.request_overrides = dict(request_overrides or {})
     agent.prefill_messages = prefill_messages or []  # Prefilled conversation turns
-    agent._force_ascii_payload = False
+    agent._force_ascii_payload = agent._wait_for_prepared_pass = False
     # Routes that rejected image content / named reasoning keys; build_api_request strips those from wire copies only.
     agent._image_rejecting_models = set()
     agent._reasoning_rejecting_routes = {}  # (provider, host, model) -> rejected reasoning keys

@@ -88,7 +88,7 @@ def run_preflight_compression(
 
     agent._deferred_prepared_pass = None
     # One-shot: the previous request was refused because it no longer fits beside the running pass.
-    _wait_for_pass = getattr(agent, "_wait_for_prepared_pass", False) is True
+    _wait_for_pass = agent._wait_for_prepared_pass is True
     agent._wait_for_prepared_pass = False
     _eligible = (
         agent.compression_enabled
