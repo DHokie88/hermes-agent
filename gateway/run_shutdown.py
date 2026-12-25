@@ -1862,7 +1862,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             )
             return
         _step = GatewayShutdownMixin._quiet_step
-        from gateway.run_shutdown_change_watcher import stop_change_watcher_before_close
+        from gateway.run_shutdown_stores import close_shared_stores, stop_change_watcher_before_close
         if not stop_change_watcher_before_close():  # the tui watcher reads these stores: end it first
             return
         # Close SQLite session DBs so --replace's new gateway does not hit 'database is locked'.
@@ -1879,15 +1879,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             _step("SessionDB handle sweep error", _sweep)
         # Same sweep for the runner's own per-profile session_search handles.
         _step("Runner SessionDB handle sweep error", lambda: GatewayRunner.close_all_session_db_handles(self))
-
-        def _close_shared() -> None:
-            # Shared stores still held in the process-wide registry (tools, cron, mirror, the storage interface).
-            # This is the safety net that guarantees no WAL write lock survives past gateway shutdown (#90837).
-            from persistence_assembly import close_all_stores
-            if closed := close_all_stores():
-                logger.debug("Closed %d shared store(s) at shutdown", closed)
-
-        _step("Shared SessionDB close error", _close_shared)
+        _step("Shared SessionDB close error", close_shared_stores)
         logger.info("Shutdown phase: SessionDB close done at +%.2fs", ctx.elapsed())
 
     async def _stop_persist_exit_state(self, ctx: GatewayShutdownMixin._StopContext) -> None:

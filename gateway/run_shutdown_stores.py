@@ -1,4 +1,4 @@
-"""Gateway stop: end the tui change watcher before the SessionDB stores are closed.
+"""Gateway stop: end the tui change watcher before the SessionDB stores are closed, then close the shared ones.
 
 The watcher reads those stores on a timer. A pass that runs after the close reopens a closed
 handle, so the stop signals the loop first and waits a bounded time. A pass still running past
@@ -24,3 +24,11 @@ def stop_change_watcher_before_close() -> bool:
         "SessionDB close/checkpoint so the pass cannot reopen a closed store; handles are left open",
     )
     return False
+
+
+def close_shared_stores() -> None:
+    """Close the stores still held in the process-wide registry (tools, cron, mirror, the storage interface).
+    This is the safety net that guarantees no WAL write lock survives past gateway shutdown (#90837)."""
+    from persistence_assembly import close_all_stores
+    if closed := close_all_stores():
+        logger.debug("Closed %d shared store(s) at shutdown", closed)

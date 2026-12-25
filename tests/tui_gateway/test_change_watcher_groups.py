@@ -238,11 +238,14 @@ def test_a_failing_driver_wake_does_not_end_the_watcher_thread(monkeypatch):
 
     started = []
     monkeypatch.setattr(server, "_skin_watcher_started", False)
+    monkeypatch.setattr(server, "_skin_watcher_thread", None)  # the fake Thread below is not a real one
+    monkeypatch.setattr(server, "_skin_watcher_stop", None)
     monkeypatch.setattr(server, "_note_skin_broadcast", lambda: None)
     monkeypatch.setattr(server, "_broadcast_skin_if_changed", lambda: None)
     monkeypatch.setattr(server, "_broadcast_watched_changes", lambda: None)
     monkeypatch.setattr(server, "_wake_room_drivers", boom)
-    monkeypatch.setattr(server.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(server.threading, "Event", lambda: SimpleNamespace(
+        wait=lambda _s: False, is_set=lambda: False))
     monkeypatch.setattr(server.threading, "Thread", lambda target, **_k: SimpleNamespace(
         start=lambda: started.append(target)))
     server._ensure_skin_watcher()

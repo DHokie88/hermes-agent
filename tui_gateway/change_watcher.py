@@ -1097,8 +1097,7 @@ def _ensure_skin_watcher() -> None:
 
     def _loop() -> None:
         while True:
-            time.sleep(0.5)
-            if stop.is_set():
+            if stop.wait(0.5):  # the pause between passes; a stop ends it at once
                 return
             # A failed skin pass or wake must never end this thread: every push (skin, sessions,
             # groups...) runs on it.

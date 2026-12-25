@@ -58,7 +58,7 @@ STOP_PATH_MODULES = (
     "gateway.restart_ack", "gateway.restart_launch", "gateway.restart_loop_guard", "gateway.restart_notice",
     "gateway.restart_watcher_env", "gateway.restart_when_idle", "gateway.run_api", "gateway.session_acp_lifecycle",
     "gateway.session_hosted_service", "gateway.session_llm_oneshot", "gateway.shutdown_flush", "gateway.status",
-    "gateway.stuck_loop_counts", "gateway.run_shutdown_change_watcher",
+    "gateway.stuck_loop_counts", "gateway.run_shutdown_stores",
     "hermes_cli._launchers", "hermes_cli.nous_auth_keepalive", "hermes_cli.observability.shared_metrics_process",
     "hermes_platform.resolver.windows_package",
     "persistence_assembly",
