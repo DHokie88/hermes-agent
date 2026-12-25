@@ -1629,7 +1629,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
 
             async def do_request(self, *args, **kwargs):
                 generation = _POLLING_GENERATION_CONTEXT.get()
-                result = await super().do_request(*args, **kwargs)
+                result = await super().do_request(*args, **adapter._cold_start_poll_kwargs(generation, kwargs))
                 adapter._observe_polling_request_result(self, generation, result)
                 return result
 
@@ -1646,6 +1646,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         generation, progress = self._begin_polling_generation()
         if not self._polling_progress_accepting:
             raise _PollingLifecycleAbort("Telegram polling teardown started")
+        self._cold_start_generation = None if schedule_verifier else generation
 
         def _generation_error_callback(error: Exception) -> None:
             if self._teardown_started or generation != self._polling_generation or error_callback is None:
@@ -1835,9 +1836,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
             effective_callback = _strict_error_callback
         try:
             # Same watchdog bound as the reconnect ladders; the TimeoutError is an OSError subclass, so
-            # the except below classifies it as a network error → background recovery.
-            # Same watchdog bound as the reconnect ladders: a wedged httpx connection pool can hang
-            # start_polling() forever at bootstrap too (#59614).
+            # the except below classifies it as a network error → background recovery. A wedged httpx
+            # connection pool can hang start_polling() forever at bootstrap too (#59614).
             _generation, progress = await self._start_polling_once(
                 self._app, drop_pending_updates=drop_pending_updates, error_callback=effective_callback,
                 abandon_app_on_timeout=require_progress,

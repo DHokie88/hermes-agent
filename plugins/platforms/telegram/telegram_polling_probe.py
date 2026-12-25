@@ -3,6 +3,7 @@ general request path stays healthy is only visible through ``getWebhookInfo.pend
 
 import asyncio
 import logging
+from dataclasses import replace
 
 logger = logging.getLogger("plugins.platforms.telegram.adapter")
 
@@ -11,6 +12,24 @@ class TelegramPendingProbeMixin:
     """Stuck-consumer probe for ``TelegramAdapter``'s polling heartbeat, plus the conflict quiet window."""
 
     _polling_conflict_quiet_banked = 0.0  # healthy polling seconds proven in earlier generations since the last 409
+    _cold_start_generation: int | None = None  # the generation connect() waits on (_await_cold_start_readiness)
+    _polling_generation: int
+    _polling_progress_event: asyncio.Event  # set by that generation's first successful getUpdates
+
+    def _cold_start_poll_kwargs(self, generation: int | None, kwargs: dict) -> dict:
+        """``do_request`` kwargs for one getUpdates: no long-poll wait until the cold start has its first success.
+
+        ``connect()`` returns only after that success, and Telegram holds a long poll on an empty queue for its
+        whole ``timeout``: a bot with nothing queued took 10 s longer to connect than one with a message waiting.
+        A retry after a timed-out first poll stays short too; the first success brings the long poll back."""
+        data = kwargs.get("request_data")
+        if (data is None or generation is None or generation != self._cold_start_generation
+                or generation != self._polling_generation  # fenced by a stop: its progress event is a new, unset one
+                or self._polling_progress_event.is_set()):
+            return kwargs
+        # PTB passes one fixed ``timeout`` to every poll of a loop, so it is replaced on the request.
+        params = [replace(p, value=0) if p.name == "timeout" else p for p in data._parameters]
+        return {**kwargs, "request_data": type(data)(params)}
 
     async def _probe_pending_updates(self, bot, probe_timeout: float) -> bool:
         """Detect a wedged or stopped getUpdates consumer via pending_update_count.
