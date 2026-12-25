@@ -4217,6 +4217,7 @@ def _try_main_fallback_chain(
     user's main fallback policy before the built-in discovery chain; read via ``get_fallback_chain`` so
     ``fallback_providers`` and legacy ``fallback_model`` keep the main agent's order."""
     try:
+        from agent.image_routing import known_to_accept_images
         from hermes_cli.config import load_config_readonly
         from hermes_cli.fallback_config import get_fallback_chain
         chain = get_fallback_chain(load_config_readonly())
@@ -4239,7 +4240,8 @@ def _try_main_fallback_chain(
         fb_norm = fb_provider.lower()
         label = f"fallback_providers[{i}]({fb_provider})"
         fb_base_url = _custom_health_base_url(fb_provider, entry.get("base_url"))
-        if fb_norm == "auto" or skip(fb_provider, fb_model, fb_base_url):
+        if fb_norm == "auto" or skip(fb_provider, fb_model, fb_base_url) or (
+                task == "vision" and not known_to_accept_images(fb_provider, fb_model)):
             tried.append(f"{label} (skipped)")
             continue
         if _is_provider_unhealthy(fb_norm, fb_base_url, fb_model):
@@ -4252,9 +4254,7 @@ def _try_main_fallback_chain(
             logger.debug("Auxiliary %s: main fallback %s failed to resolve: %s", task or "call", label, exc)
             fb_client, resolved_model = None, None
         if fb_client is not None and _fallback_lane(fb_client, resolved_model or fb_model, fb_provider) not in skip_lanes:
-            too_small = _context_too_small(
-                entry, fb_provider, resolved_model or fb_model, min_ctx, task=task, label=label,
-            )
+            too_small = _context_too_small(entry, fb_provider, resolved_model or fb_model, min_ctx, task=task, label=label)
             if too_small:
                 tried.append(too_small)
                 continue

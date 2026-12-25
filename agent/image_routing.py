@@ -501,6 +501,14 @@ def _lookup_supports_vision(
     return None
 
 
+def known_to_accept_images(provider: str, model: str) -> bool:
+    """True only when the model is KNOWN to take images. Gate for the main fallback chain: those entries were
+    chosen for chat, so an unknown one must not receive the user's picture. ``supports_vision: true`` on the
+    model declares it."""
+    from hermes_cli.config import load_config_readonly
+    return _lookup_supports_vision(provider, model, load_config_readonly()) is True
+
+
 def decide_image_input_mode(
     provider: str,
     model: str,
