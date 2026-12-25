@@ -8,6 +8,7 @@ the operator's retry. Cooldown order, the ``crashed`` exclusion and the curated 
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -109,3 +110,48 @@ def test_respawn_guard_cleared_stamp_lets_operator_retry(kanban_home):
         assert kb.unblock_task(conn, tid)
         assert kb.get_task(conn, tid).status == "ready"
         assert kbd.check_respawn_guard(conn, tid) is None
+
+
+@pytest.mark.parametrize(
+    "change, expected",
+    [
+        ("none", "rate_limit_cooldown"),
+        ("other_profile", None),
+        ("other_model", None),
+        # The recovery flow of set_model_override: set while running, then retry.
+        ("other_model_while_running", None),
+        ("same_model_again", "rate_limit_cooldown"),
+        ("there_and_back", "rate_limit_cooldown"),
+        ("unknown_history", "rate_limit_cooldown"),
+    ],
+)
+def test_rate_limit_cooldown_belongs_to_the_lane_that_hit_the_wall(kanban_home, monkeypatch, change, expected):
+    """A card moved to another profile or model starts on the next tick; the
+    quota wall it hit says nothing about the new lane."""
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="lane", assignee="a", model_override="m1", provider_override="p1")
+        kb.claim_task(conn, tid)
+        run_id = kb.get_task(conn, tid).current_run_id
+        if change == "other_model_while_running":
+            kb.set_model_override(conn, tid, "m2", "p2")
+        conn.execute("UPDATE task_runs SET outcome='rate_limited', status='rate_limited', ended_at=? WHERE id=?",
+                     (int(time.time()), run_id))
+        conn.execute("UPDATE tasks SET status='ready', current_run_id=NULL, claim_lock=NULL, claim_expires=NULL, "
+                     "last_failure_error='exited rate-limited (quota wall)' WHERE id=?", (tid,))
+        if change == "unknown_history":
+            conn.execute("DELETE FROM task_events WHERE task_id=?", (tid,))
+        conn.commit()
+        if change == "other_profile":
+            kb.assign_task(conn, tid, "b")
+        elif change in ("other_model", "there_and_back"):
+            kb.set_model_override(conn, tid, "m2", "p2")
+        if change in ("same_model_again", "there_and_back"):
+            kb.set_model_override(conn, tid, "m1", "p1")
+        assert kbd.check_respawn_guard(conn, tid) == expected
+
+
+def test_describe_suppression_names_a_busy_profile():
+    """Work waiting for a profile at its cap must not look like a broken one."""
+    res = kbd.DispatchResult(skipped_per_profile_capped=[("t_1", "a", 1), ("t_2", "a", 1)])
+    assert kbd.describe_suppression([None, res]) == "profile_busy=2"

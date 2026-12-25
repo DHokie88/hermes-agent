@@ -117,12 +117,10 @@ class DispatchResult:
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
     """One line naming why the tick(s) held ready work back, or ``""``.
 
-    ``active_pr=1, recent_success=2, rate_limited=1, skipped_locked=1,
-    memory_pressure=critical`` — the respawn-guard reasons counted per task
-    plus the tick-level holds. Feeds the "dispatcher stuck" warnings of the
-    CLI daemon and the embedded gateway dispatcher, which otherwise report a
-    bare zero-spawn count while ``hermes kanban tail`` is the only place the
-    guard reason is written (#111910).
+    ``active_pr=1, profile_busy=1, recent_success=2, rate_limited=1,
+    skipped_locked=1, memory_pressure=critical`` — guard reasons and cards of a
+    profile at its cap, counted per task, plus the tick-level holds. Feeds the
+    "dispatcher stuck" warnings, else a bare zero-spawn count (#111910).
     """
     counts: dict[str, int] = {}
     pressure: Optional[str] = None
@@ -131,6 +129,8 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             continue
         for _task_id, reason in res.respawn_guarded:
             counts[reason] = counts.get(reason, 0) + 1
+        if res.skipped_per_profile_capped:
+            counts["profile_busy"] = counts.get("profile_busy", 0) + len(res.skipped_per_profile_capped)
         if res.rate_limited:
             counts["rate_limited"] = counts.get("rate_limited", 0) + len(res.rate_limited)
         if res.skipped_locked:

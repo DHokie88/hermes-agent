@@ -56,7 +56,8 @@ def check_respawn_guard(
     ``"rate_limit_cooldown"`` (latest run ``rate_limited`` within the cooldown;
     checked BEFORE ``blocker_auth`` because the run's own recorded error is
     quota-flavored and would otherwise park the task forever — that path never
-    increments ``consecutive_failures``), ``"blocker_auth"`` (the evidence
+    increments ``consecutive_failures``; lifted when the card has moved to another
+    profile or model since that run was claimed), ``"blocker_auth"`` (the evidence
     picked by ``_blocker_evidence`` matches a quota/auth pattern while the
     task's ``last_failure_error`` stamp still stands — ``unblock_task``,
     ``complete_task`` or ``assign_task`` to a different profile NULLs the stamp, and a cleared
@@ -70,7 +71,7 @@ def check_respawn_guard(
     passes own those.
     """
     row = conn.execute(
-        "SELECT last_failure_error FROM tasks WHERE id = ?",
+        "SELECT last_failure_error, assignee, model_override, provider_override FROM tasks WHERE id = ?",
         (task_id,),
     ).fetchone()
     if row is None:
@@ -85,7 +86,7 @@ def check_respawn_guard(
     #    forever, spaced, and reaches neither the breaker nor blocker_auth.
     rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
     latest_run = conn.execute(
-        "SELECT outcome, ended_at, metadata, error FROM task_runs "
+        "SELECT id, profile, outcome, ended_at, metadata, error FROM task_runs "
         "WHERE task_id = ? AND ended_at IS NOT NULL "
         "ORDER BY ended_at DESC, id DESC LIMIT 1",  # runs end on whole seconds: the later insert wins a tie
         (task_id,),
@@ -122,9 +123,10 @@ def check_respawn_guard(
             # the stamped rate-limit text doesn't re-trap the task.
             return None
         ended_at = _kb._to_epoch(latest_run["ended_at"])
-        if ended_at is not None and (now - ended_at) < rl_cooldown:
+        if ended_at is not None and (now - ended_at) < rl_cooldown \
+                and not _lane_changed_since(conn, task_id, latest_run, row):
             return "rate_limit_cooldown"
-        # Cooldown elapsed — return early so blocker_auth doesn't catch the
+        # Cooldown elapsed, or the card left the walled lane — return early so blocker_auth doesn't catch the
         # stamped rate-limit text; this path intentionally retries forever
         # (spaced by the cooldown) until quota returns or a real run supersedes it.
         return None
@@ -203,6 +205,28 @@ def _blocker_evidence(stamp: Any, latest_run: Optional[sqlite3.Row]) -> Optional
     if latest_run["error"] is not None:
         return _kb._lossy_text(latest_run["error"])
     return _kb._lossy_text(stamp) if latest_run["outcome"] in _STAMPING_OUTCOMES else None
+
+
+def _lane_changed_since(conn: sqlite3.Connection, task_id: str, run: sqlite3.Row, task: sqlite3.Row) -> bool:
+    """True when ``task`` would now run on another profile, model or provider than ``run`` did.
+
+    The quota wall belongs to the lane that hit it, so an operator's move to another lane need not
+    wait for it. Compared against the override in force when ``run`` was claimed: one set while the
+    run was live only applies to the next dispatch. Unknown history stays guarded (fail closed)."""
+    if run["profile"] and task["assignee"] and run["profile"] != task["assignee"]:
+        return True
+    event = conn.execute(
+        "SELECT kind, payload FROM task_events WHERE task_id = ? AND kind IN ('created', 'model_override_set') "
+        "AND id < (SELECT MIN(id) FROM task_events WHERE task_id = ? AND run_id = ? AND kind = 'claimed') "
+        "ORDER BY id DESC LIMIT 1", (task_id, task_id, run["id"]),
+    ).fetchone()
+    data = _kb._json_or(event["payload"], {}) if event is not None else None
+    keys = ("model_override", "provider_override") if event is not None and event["kind"] == "created" else (
+        "model", "provider")
+    if not isinstance(data, dict) or not all(k in data for k in keys):
+        return False
+    return tuple(data[k] or None for k in keys) != (
+        task["model_override"] or None, task["provider_override"] or None)
 
 
 def _rows_since(conn: sqlite3.Connection, table: str, task_id: str, since: int, where: str = "", *,
