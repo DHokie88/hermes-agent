@@ -106,8 +106,8 @@ def test_the_gateway_loop_applies_a_cap_edit_and_stays_quiet_otherwise(tmp_path,
         def auto_decompose_tick(self, auto_decompose_per_tick):
             return 0
 
-        def ready_nonempty(self):
-            return False
+        def pending_cards(self):
+            return {}
 
         def tick_once(self):
             seen["caps"].append(self.settings.max_in_progress)
@@ -120,7 +120,7 @@ def test_the_gateway_loop_applies_a_cap_edit_and_stays_quiet_otherwise(tmp_path,
     monkeypatch.setattr(kw, "_KanbanDispatcher", _RecordingDispatcher)
     monkeypatch.setattr(kw, "_kanban_dispatch_allowed", lambda: True)
     monkeypatch.setattr(kw, "_resolve_auto_decompose_settings", lambda _lc: (False, 3))
-    monkeypatch.setattr(kw, "_log_spawn_results", lambda _results: True)
+    monkeypatch.setattr(kw, "_log_spawn_results", lambda _results: None)
     real_sleep = asyncio.sleep
     monkeypatch.setattr(kw.asyncio, "sleep", lambda _s: real_sleep(0))
 

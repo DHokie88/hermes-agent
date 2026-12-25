@@ -17,6 +17,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_graph as kbg
+from hermes_cli.kanban_dispatch_health import describe_suppression
 
 
 @pytest.fixture
@@ -176,4 +177,4 @@ def test_a_decomposed_child_moved_to_another_model_starts(kanban_home, monkeypat
 def test_describe_suppression_names_a_busy_profile():
     """Work waiting for a profile at its cap must not look like a broken one."""
     res = kbd.DispatchResult(skipped_per_profile_capped=[("t_1", "a", 1), ("t_2", "a", 1)])
-    assert kbd.describe_suppression([None, res]) == "profile_busy=2"
+    assert describe_suppression([None, res]) == "profile_busy=2"

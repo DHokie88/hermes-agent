@@ -112,35 +112,11 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
-
-
-def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
-    """One line naming why the tick(s) held ready work back, or ``""``.
-
-    ``active_pr=1, profile_busy=1, recent_success=2, rate_limited=1,
-    skipped_locked=1, memory_pressure=critical`` — guard reasons and cards of a
-    profile at its cap, counted per task, plus the tick-level holds. Feeds the
-    "dispatcher stuck" warnings, else a bare zero-spawn count (#111910).
-    """
-    counts: dict[str, int] = {}
-    pressure: Optional[str] = None
-    for res in results:
-        if res is None:
-            continue
-        for _task_id, reason in res.respawn_guarded:
-            counts[reason] = counts.get(reason, 0) + 1
-        if res.skipped_per_profile_capped:
-            counts["profile_busy"] = counts.get("profile_busy", 0) + len(res.skipped_per_profile_capped)
-        if res.rate_limited:
-            counts["rate_limited"] = counts.get("rate_limited", 0) + len(res.rate_limited)
-        if res.skipped_locked:
-            counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
-        if res.memory_pressure:
-            pressure = res.memory_pressure
-    parts = [f"{k}={v}" for k, v in sorted(counts.items())]
-    if pressure:
-        parts.append(f"memory_pressure={pressure}")
-    return ", ".join(parts)
+    at_capacity: bool = False
+    """True when ``max_spawn`` / ``max_in_progress`` left no free worker slot."""
+    spawn_failed: list[tuple[str, str]] = field(default_factory=list)
+    """``(task_id, reason)`` of cards claimed but not started: ``"spawn_failed"``,
+    or ``"host_refused"`` when the failure is the host's, not the card's."""
 
 
 # Bounded registry of recently-reaped worker exits, filled by the reap loop in
@@ -1748,19 +1724,16 @@ def dispatch_profile_allowlist_summary() -> str:
             "profile, or the config could not be read — omit the key to allow any)")
 
 
-def _has_spawnable(conn: sqlite3.Connection, status: str) -> bool:
+def spawnable_ids(conn: sqlite3.Connection, status: str) -> list[str]:
+    """Unclaimed cards of *status* assigned to a profile this home may spawn."""
     rows = conn.execute(
-        "SELECT DISTINCT assignee FROM tasks "
+        "SELECT id, assignee FROM tasks "
         "WHERE status = ? AND assignee IS NOT NULL AND claim_lock IS NULL",
         (status,),
     ).fetchall()
-    if not rows:
-        return False
-    profile_exists = _profile_exists_fn()
-    if profile_exists is None:
-        # Can't introspect — assume spawnable, preserve legacy behavior.
-        return True
-    return any(profile_exists(row["assignee"]) for row in rows)
+    profile_exists = _profile_exists_fn() if rows else None
+    # Can't introspect — assume spawnable, preserve legacy behavior.
+    return [row["id"] for row in rows if profile_exists is None or profile_exists(row["assignee"])]
 
 
 def has_spawnable_ready(conn: sqlite3.Connection) -> bool:
@@ -1770,12 +1743,12 @@ def has_spawnable_ready(conn: sqlite3.Connection) -> bool:
     "correctly idle" (only control-plane lanes waiting on ``claim_task``). Falls
     back to "any assigned" when profiles cannot import and no allowlist is set.
     """
-    return _has_spawnable(conn, "ready")
+    return bool(spawnable_ids(conn, "ready"))
 
 
 def has_spawnable_review(conn: sqlite3.Connection) -> bool:
     """:func:`has_spawnable_ready` for the review column."""
-    return _has_spawnable(conn, "review")
+    return bool(spawnable_ids(conn, "review"))
 
 
 def review_dispatch_enabled() -> bool:
@@ -2130,6 +2103,7 @@ def _dispatch_lane_task(
         else:
             workspace = _kbw.resolve_workspace(claimed, board=board)
     except Exception as exc:
+        result.spawn_failed.append((claimed.id, "spawn_failed"))
         if _record_task_failure(
             conn, claimed.id, f"workspace: {exc}",
             outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
@@ -2165,6 +2139,7 @@ def _dispatch_lane_task(
         infrastructure = isinstance(exc, (RestartSafeScopeUnavailable, ProfileConfigUnavailable))
         if infrastructure:
             _kb._log.warning("kanban dispatcher: spawn of %s deferred, host cannot place the worker: %s", claimed.id, exc)
+        result.spawn_failed.append((claimed.id, "host_refused" if infrastructure else "spawn_failed"))
         if _record_task_failure(
             conn, claimed.id, str(exc),
             outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
@@ -2226,12 +2201,14 @@ def _tick_spawn_budget(
     # Both ready and review loops consume from the same budget.
     if max_spawn is not None:
         if running_count >= max_spawn:
+            result.at_capacity = True
             return False, None
         spawn_budget = max_spawn - running_count
 
     if max_in_progress is not None:
         total_running = running_count + count_running_tasks_other_boards(board)
         if total_running >= max_in_progress:
+            result.at_capacity = True
             return False, None
         remaining = max_in_progress - total_running
         if spawn_budget is None or spawn_budget > remaining:
