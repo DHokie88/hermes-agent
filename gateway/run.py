@@ -4247,6 +4247,7 @@ async def _shutdown_mcp_servers_nonblocking(timeout: float = 5.0, config: Any = 
     # and blew the 5s budget before the wildcard pass started.
     reserve = min(1.0, timeout / 2)
     profile_budget = max(0.0, timeout - reserve)
+    started = time.monotonic()
 
     def _profile_pass(profile_name: str, profile_home: Path) -> None:
         from tools.mcp.runtime import shutdown_mcp_servers
@@ -4273,9 +4274,11 @@ async def _shutdown_mcp_servers_nonblocking(timeout: float = 5.0, config: Any = 
             worker.join(max(0.0, deadline - time.monotonic()))
         if not any(worker.is_alive() for worker in workers):
             all_profiles_done.set()  # a wedged profile pass is still a miss, not a success
+        # Whatever the profile passes did not use goes to the trailing pass (never below the reserve).
+        remaining = max(reserve, timeout - (time.monotonic() - started))
         try:
             with launch_profile_scope_if_multiplexed():
-                shutdown_mcp_servers(timeout=reserve)
+                shutdown_mcp_servers(timeout=remaining)
         except Exception:
             logger.debug("MCP shutdown raised", exc_info=True)
 
