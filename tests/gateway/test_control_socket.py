@@ -1,6 +1,7 @@
 """Tests for the gateway control socket (#92091 migration step 1)."""
 
 import asyncio
+import contextlib
 import errno
 import json
 import socket
@@ -431,6 +432,39 @@ def test_long_home_end_to_end_via_pointer(tmp_path: Path):
 
     assert _run(scenario()) == {"pid": 9}
     assert not (deep / "gateway.sock.path").exists()
+
+
+def test_clean_stop_removes_the_fallback_directory_it_created(tmp_path: Path, monkeypatch):
+    """The shared-temp fallback dir the server creates for an over-long home (``_bind_posix``
+    mkdir) is removed again on a clean ``stop()`` — the same guarantee the squat-proof mkdtemp
+    root already had. Leaked copies pile up as empty ``/tmp/hermes-gw-<hash>`` dirs, one per
+    long-home gateway or test process, forever."""
+    import tempfile
+
+    from gateway.control_socket import _home_hash
+
+    # Keep the fallback inside a short private root of this test: never the real /tmp.
+    temp_root = Path(tempfile.mkdtemp(prefix="hfb-", dir="/tmp"))
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(temp_root))
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    deep = tmp_path / ("p" * 120) / ".hermes"
+    deep.mkdir(parents=True)
+    fallback_dir = temp_root / f"hermes-gw-{_home_hash(deep)}"
+
+    async def scenario():
+        server = GatewayControlServer(deep, verb_handlers={"identify": lambda: {"pid": 9}})
+        assert await server.start()
+        try:
+            assert (fallback_dir / "control.sock").is_socket()  # the fallback path was really taken
+        finally:
+            await server.stop()
+
+    try:
+        _run(scenario())
+        assert not fallback_dir.exists()
+    finally:
+        with contextlib.suppress(OSError):
+            temp_root.rmdir()
 
 
 def test_no_socket_returns_none_fast(home: Path):

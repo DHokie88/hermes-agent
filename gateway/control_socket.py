@@ -327,6 +327,7 @@ class GatewayControlServer:
         self._bind_path: Optional[Path] = None
         self._pointer_file: Optional[Path] = None
         self._fallback_root: Optional[Path] = None  # mkdtemp root created for a squatted fallback
+        self._fallback_dir: Optional[Path] = None  # private temp dir this server created (rmdir on cleanup)
         self._file_identities = {}
         self._handlers: dict[str, Callable[..., dict[str, Any]]] = {
             "identify": build_identify_payload, "status": build_status_payload, **(verb_handlers or {})}
@@ -386,6 +387,8 @@ class GatewayControlServer:
                 logger.warning("Fallback control directory %s is not private; using a fresh one", bind_path.parent)
                 bind_path = _squat_proof_fallback(bind_path)
                 self._fallback_root = bind_path.parent.parent
+            else:
+                self._fallback_dir = bind_path.parent
         if bind_path.is_symlink():
             raise PermissionError("control socket cannot be a symlink")
         # We only get here after winning the PID-file O_EXCL race, so any existing
@@ -470,6 +473,14 @@ class GatewayControlServer:
                 (self._fallback_root / f"hermes-gw-{_home_hash(self._home)}").rmdir()
                 self._fallback_root.rmdir()
             self._fallback_root = None
+        if self._fallback_dir is not None:
+            # The shared-temp fallback dir this server created (``_bind_posix`` mkdir) is removed
+            # again on a clean stop: rmdir only succeeds when empty, and the same owner/mode-0700
+            # check the bind side uses, so a live sibling's directory is never touched.
+            with contextlib.suppress(OSError):
+                if _private_directory(self._fallback_dir):
+                    self._fallback_dir.rmdir()
+            self._fallback_dir = None
 
     def handle_request_line(self, raw: bytes, peer_subject: Optional[str] = None) -> bytes:
         """One JSON request line -> one JSON response line. Never raises (shared by POSIX + pipe)."""
