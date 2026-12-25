@@ -306,11 +306,11 @@ _YAML_CACHE_MAX = 8192
 _YAML_CACHE_LOCK = threading.Lock()
 
 
-def _read_yaml(path: Path) -> Any:
+def _read_yaml(path: Path, *, shared: bool = False) -> Any:
     """Parsed *path* (``{}`` when empty, ``None`` + warning when unreadable). An unchanged file (same
     ``utils.file_cache_version``) is parsed once per process, however many threads read it at once: every
     install of a default-plugins pass reads the whole in-tree catalog, thousands of files, again; the caller
-    gets its own copy."""
+    gets its own copy unless *shared* (it only reads the value and keeps no part of it)."""
     from utils import file_cache_version
     with _YAML_CACHE_LOCK:
         try:
@@ -326,7 +326,7 @@ def _read_yaml(path: Path) -> Any:
         except Exception as exc:
             logger.warning("Plugin catalog: failed to read %s: %s", path, exc)
             return None
-    return copy.deepcopy(data)
+    return data if shared else copy.deepcopy(data)
 
 
 def _removed_from_list(raw_list: Any) -> list[RemovedEntry]:
@@ -350,7 +350,7 @@ def load_catalog(catalog_dir: Optional[Path] = None) -> list[PluginCatalogEntry]
     for path in sorted(root.glob("*.yaml")):
         if path.name == "removed.yaml":
             continue
-        data = _read_yaml(path)
+        data = _read_yaml(path, shared=True)  # entry_from_mapping copies what it keeps
         entry = entry_from_mapping(data, str(path)) if data is not None else None
         if entry is not None:
             entries.append(entry)

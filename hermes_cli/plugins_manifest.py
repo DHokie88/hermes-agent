@@ -11,6 +11,7 @@ import logging
 import re
 from contextlib import suppress
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple, Union
 
@@ -629,6 +630,7 @@ def _env_name_list(value: Any) -> list:
 MANIFEST_FILES = ("plugin.yaml", "plugin.yml", "plugin.json")
 
 
+@lru_cache(maxsize=1024)  # one pure-Python parse per manifest text; every served profile rescans the same ones
 def declared_version(text: str) -> str:
     """The ``version`` a manifest's text declares, spelled as written: ``version: 1.10`` is ``1.10``, not
     the float ``1.1``. JSON is YAML, so ``plugin.json`` reads here too. The agent row and the app's

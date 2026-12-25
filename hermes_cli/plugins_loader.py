@@ -172,6 +172,11 @@ def _evict_modules(module_name: str) -> None:
             sys.modules.pop(name, None)
 
 
+# Path -> (source digest, code). Code objects are immutable, so every load of the same bytes can share one:
+# a multiplexing gateway loads the same plugins once per served profile and compiled them each time.
+_CODE_BY_PATH: dict[str, tuple[bytes, types.CodeType]] = {}
+
+
 class _PackageSource(importlib.machinery.SourceFileLoader):
     """A completed SDK import belongs to one source tree and profile namespace."""
 
@@ -180,7 +185,12 @@ class _PackageSource(importlib.machinery.SourceFileLoader):
     def get_code(self, fullname: str) -> types.CodeType:
         # Equal-size releases installed within a second share a timestamp-based pyc.
         path = self.get_filename(fullname)
-        return self.source_to_code(self.get_data(path), path)
+        data = self.get_data(path)
+        digest = hashlib.sha256(data).digest()
+        cached = _CODE_BY_PATH.get(path)
+        if cached is None or cached[0] != digest:
+            cached = _CODE_BY_PATH[path] = (digest, self.source_to_code(data, path))
+        return cached[1]
 
 
 class _PackageFinder(importlib.machinery.FileFinder):

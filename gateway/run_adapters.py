@@ -1022,6 +1022,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
     ) -> int:
         """Prepare all secondary profiles sequentially, then connect staged adapters in conflict-free waves."""
         batch = _SecondaryConnectBatch(defer_installs=True)  # boot's: the reconcile's builds stay inline
+        started = time.monotonic()
         try:
             for profile_name, profile_home in profile_homes:
                 if profile_name == active:
@@ -1043,6 +1044,9 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         except BaseException:
             batch.rollback(self._release_secondary_claims)
             raise
+        # No adapter connects until every profile is prepared: name the step, or it is a silent gap.
+        logger.info("Prepared adapters of %d secondary profile(s) in %.1fs",
+                    len(self._served_profile_signatures), time.monotonic() - started)
         return await self._connect_staged_profile_adapters(batch, claimed, transient_failed)
 
     async def _start_secondary_profile_adapters(self) -> int:
