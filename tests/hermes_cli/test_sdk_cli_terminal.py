@@ -256,6 +256,44 @@ def test_the_terminal_is_restored_when_the_command_ends_before_its_raw_read(monk
     assert not readers[0].is_alive() and termios.tcgetattr(inner) == before
 
 
+def test_one_ctrl_c_ends_the_command_wherever_it_cuts_into_the_wait(monkeypatch):
+    """One press at each of the first steps of the main thread's wait, in turn."""
+    monkeypatch.setattr(cli, "_POLL_SECS", 0.001)
+    waiting = cli._result.__code__
+
+    def press_at(step: int) -> None:
+        steps = 0
+
+        def trace(frame, event, arg):
+            nonlocal steps
+            caller = frame
+            while caller is not None and caller.f_code is not waiting:
+                caller = caller.f_back
+            if caller is not None and event in ("line", "return"):
+                steps += 1
+                if steps == step:
+                    _thread.interrupt_main()
+            return trace
+
+        def handler(values, *, cli_wait, **others):
+            assert cli_wait(30)
+
+        second_press = threading.Timer(10, _thread.interrupt_main)  # only a stuck command needs it
+        second_press.start()
+        before = sys.gettrace()
+        sys.settrace(trace)
+        try:
+            assert cli.run_action(argparse.Namespace(_plugin_arguments=(), _plugin_action=handler)) == 0
+        except SystemExit as exc:
+            pytest.fail(f"the press at step {step} did not end the command; a second one did ({exc.code})")
+        finally:
+            sys.settrace(before)
+            second_press.cancel()
+
+    for step in range(1, 41):
+        press_at(step)
+
+
 @pytest.fixture
 def opened(monkeypatch):
     pages: list[str] = []

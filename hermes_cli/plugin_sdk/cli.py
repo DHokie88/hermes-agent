@@ -9,8 +9,9 @@ import argparse
 import logging
 import sys
 import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import Future, wait
+from concurrent.futures import Future
 from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -22,8 +23,8 @@ logger = logging.getLogger(__name__)
 
 INTERRUPTED_STATUS = 130
 _KINDS = MappingProxyType({"str": str, "int": int, "float": float})
-# Windows delivers Ctrl-C to a waiting main thread only between timed waits.
-_POLL_SECS = 0.25
+# How long a finished command may go unnoticed; Ctrl-C itself cuts the sleep short or ends it.
+_POLL_SECS = 0.05
 
 CliOutcome = tuple[str, int] | None
 
@@ -231,6 +232,7 @@ def _run_interruptible(handler: Callable[..., CliOutcome], values: dict[str, Any
 
     interrupted = threading.Event()
     outcome: Future[CliOutcome] = Future()
+    ended: list[bool] = []
     terminal = more(interrupted)
 
     def work() -> None:
@@ -242,21 +244,28 @@ def _run_interruptible(handler: Callable[..., CliOutcome], values: dict[str, Any
             ))
         except BaseException as exc:  # health: allow BLE001 -- the main thread re-raises it, SystemExit included
             outcome.set_exception(exc)
+        finally:
+            ended.append(True)
 
     try:
         spawn_context_thread(work, name="plugin-cli-action").start()
-        return _result(outcome)
+        return _result(outcome, ended)
     except KeyboardInterrupt:
         try:
             interrupted.set()
-            return _result(outcome)
+            return _result(outcome, ended)
         except KeyboardInterrupt:
             raise SystemExit(INTERRUPTED_STATUS) from None
     finally:  # the handler's daemon thread may still be in a raw read, and dies with this process
         restore_terminal(interrupted)
 
 
-def _result(outcome: Future[CliOutcome]) -> CliOutcome:
-    while not outcome.done():
-        wait((outcome,), timeout=_POLL_SECS)
+def _result(outcome: Future[CliOutcome], ended: list[bool]) -> CliOutcome:
+    """*outcome*, asked only once the handler has ended.
+
+    Waiting takes no lock: a Ctrl-C between an acquire and its release (``concurrent.futures.wait`` has
+    that gap) would leave the handler's thread unable to hand over its result.
+    """
+    while not ended:
+        time.sleep(_POLL_SECS)
     return outcome.result()

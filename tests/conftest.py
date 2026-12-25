@@ -24,6 +24,7 @@ import importlib
 import ipaddress
 import os
 import shutil
+import signal
 import socket
 import socketserver
 import sqlite3
@@ -1377,10 +1378,18 @@ def _configure_hypothesis(config) -> None:
     settings.load_profile("hermes")
 
 
+def _take_ctrl_c() -> None:
+    """A run started with ``&`` by a script inherits SIGINT ignored: ``interrupt_main`` then does
+    nothing, and so does a SIGINT sent to a child, so tests that press Ctrl-C wait forever."""
+    if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
 @pytest.hookimpl(trylast=True)  # after _pytest.tmpdir has built config._tmp_path_factory
 def pytest_configure(config):
     """Register markers used by hermetic conftest."""
     _relocate_basetemp_outside_operator_home(config)
+    _take_ctrl_c()
     _stop_in_process_servers_fast()
     _leaked_pythonpath = _drop_hermes_exported_pythonpath()
     if _leaked_pythonpath:
