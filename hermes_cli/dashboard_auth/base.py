@@ -124,6 +124,9 @@ class DashboardAuthProvider(ABC):
     ``single_account`` (True only when the provider itself can never admit more than one account,
     e.g. one username/password; unset, the startup log, ``hermes doctor`` and Desktop's Web Access
     pane warn that everyone it admits acts as the owner — see ``dashboard_auth.single_owner``).
+    ``process_credential`` (True when the credential comes from the process environment: every
+    profile of one process then builds the same provider, so ignoring a profile's copy loses no
+    setting and is not worth a warning).
     ``issuer_id`` (read-only) is the public identifier of this provider's registration with its
     identity issuer (an OAuth client id), or None; ``/api/status`` reports it to direct local
     callers, and a same-machine proxy can relay that to anyone, so it must never be a secret.
@@ -137,6 +140,7 @@ class DashboardAuthProvider(ABC):
     interactive_login: bool = True
     refresh_reuse_detection: bool = True
     single_account: bool = False
+    process_credential: bool = False
 
     @property
     def issuer_id(self) -> Optional[str]:

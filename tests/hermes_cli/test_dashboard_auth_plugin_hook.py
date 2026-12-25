@@ -181,6 +181,33 @@ def test_profile_manager_cannot_replace_launch_home_auth_provider():
     assert "basic" not in profile_manager._ownership_ledger
 
 
+@pytest.mark.parametrize(("process_credential", "level"), [(False, "WARNING"), (True, "DEBUG")])
+def test_an_ignored_profile_provider_warns_only_when_a_setting_is_lost(process_credential, level, caplog):
+    """A credential from the process environment is the same in every profile: nothing to warn about."""
+    manager, _ctx = _real_ctx()
+    profile_scope = hermes_home_key(Path(manager.scope_key) / "profiles" / "bot")
+    profile_ctx = PluginContext(
+        PluginManifest(name="basic", version="0.0.1", kind="backend"),
+        manager=PluginManager(scope_key=profile_scope),
+    )
+    provider = _Basic("profile")
+    provider.process_credential = process_credential
+
+    with caplog.at_level("DEBUG", logger="hermes_cli.plugins"):
+        assert profile_ctx.register_dashboard_auth_provider(provider) is None
+
+    assert [r.levelname for r in caplog.records if "ignoring it" in r.getMessage()] == [level]
+    assert get_provider("basic") is None
+
+
+def test_the_deployment_token_provider_is_a_process_credential():
+    from plugins.dashboard_auth.basic import BasicAuthProvider
+    from plugins.dashboard_auth.session_token import SessionTokenProvider
+
+    assert SessionTokenProvider.process_credential
+    assert not BasicAuthProvider.process_credential
+
+
 def test_profile_directory_can_be_the_process_launch_home(monkeypatch, tmp_path):
     """A process launched directly into a profile owns dashboard auth."""
     launch_home = tmp_path / "profiles" / "bot"

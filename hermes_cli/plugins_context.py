@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Mapping, Optional, Sequence
@@ -933,7 +934,8 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
             return
         launch_scope = _facade().hermes_home_key(_facade().get_process_hermes_home())
         if self._manager.scope_key != launch_scope:
-            _facade().logger.warning(
+            _facade().logger.log(
+                logging.DEBUG if provider.process_credential else logging.WARNING,
                 "Plugin '%s' tried to register dashboard-auth provider %s "
                 "from profile scope %s; ignoring it because dashboard auth "
                 "is owned by launch scope %s.",
