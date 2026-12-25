@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -167,6 +169,17 @@ class PluginCatalogEntry:
     # Lookup-time, not catalog data: True when the live catalog could not be read and this entry is the
     # copy shipped with the checkout (see ``plugins_cmd_catalog.stale_catalog_pin``).
     shipped_fallback: bool = field(default=False, compare=False)
+
+    def clone(self) -> PluginCatalogEntry:
+        """A copy that shares nothing mutable: a built entry is kept for the next caller (the fields of
+        ``reviewed_scan_findings`` are immutable). Skips ``__init__``: a gateway start makes ~200k."""
+        caps = object.__new__(CatalogCapabilities)
+        caps.__dict__.update((key, list(value)) for key, value in self.capabilities.__dict__.items())
+        twin = object.__new__(PluginCatalogEntry)
+        twin.__dict__.update(self.__dict__)
+        twin.__dict__.update(capabilities=caps, screenshots=list(self.screenshots), platforms=list(self.platforms),
+                             known_issues=list(self.known_issues))
+        return twin
 
     @property
     def install_identifier(self) -> str:
@@ -329,6 +342,33 @@ def _read_yaml(path: Path, *, shared: bool = False) -> Any:
     return data if shared else copy.deepcopy(data)
 
 
+# A gateway builds the catalog once per served profile. An entry depends only on its source mapping and the
+# running version; the version matters only to a ``default: ">=X"`` string, so those are built every time.
+_ENTRY_CACHE: dict[Path, tuple[Any, PluginCatalogEntry]] = {}
+
+
+def _reusable(data: Any) -> bool:
+    return isinstance(data, dict) and not isinstance(data.get("default"), str)
+
+
+def _tree_entry(path: Path) -> Optional[PluginCatalogEntry]:
+    """The entry *path* holds, built once per file version: ``_read_yaml`` returns the same object until
+    the file changes. The caller gets its own copy."""
+    data = _read_yaml(path, shared=True)  # entry_from_mapping copies what it keeps
+    if data is None:
+        return None
+    cached = _ENTRY_CACHE.get(path)
+    if cached is not None and cached[0] is data:
+        return cached[1].clone()
+    entry = entry_from_mapping(data, str(path))
+    if entry is None or not _reusable(data):
+        return entry
+    if len(_ENTRY_CACHE) >= _YAML_CACHE_MAX:
+        _ENTRY_CACHE.clear()
+    _ENTRY_CACHE[path] = (data, entry)
+    return entry.clone()
+
+
 def _removed_from_list(raw_list: Any) -> list[RemovedEntry]:
     if not isinstance(raw_list, list):
         return []
@@ -350,8 +390,7 @@ def load_catalog(catalog_dir: Optional[Path] = None) -> list[PluginCatalogEntry]
     for path in sorted(root.glob("*.yaml")):
         if path.name == "removed.yaml":
             continue
-        data = _read_yaml(path, shared=True)  # entry_from_mapping copies what it keeps
-        entry = entry_from_mapping(data, str(path)) if data is not None else None
+        entry = _tree_entry(path)
         if entry is not None:
             entries.append(entry)
     return entries
@@ -468,9 +507,85 @@ def invalidate_live_cache_for_home(home: Path) -> None:
     cache is absent (first run, other profiles that never opened the plugins hub).
     """
     try:
-        (Path(home) / "cache" / "plugin-catalog.json").unlink(missing_ok=True)
+        cache = Path(home) / "cache" / "plugin-catalog.json"
+        _invalidated_caches.add(cache)
+        cache.unlink(missing_ok=True)
     except Exception as exc:
         logger.debug("Plugin catalog: could not drop the live cache under %s: %s", home, exc)
+
+
+class _LiveDocument(dict):
+    """A parsed live catalog that knows the sha256 of its text: the key for its built entries."""
+    digest = ""
+
+
+def _parse_live_text(text: str) -> Any:
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        return data
+    document = _LiveDocument(data)
+    document.digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return document
+
+
+# The last document's built entries, by digest: every profile's cache file holds the same published text.
+_live_built: tuple[str, list[Optional[PluginCatalogEntry]]] = ("", [])
+
+
+def _live_entries(data: dict[str, Any], raw_entries: list) -> list[PluginCatalogEntry]:
+    global _live_built
+    digest = getattr(data, "digest", "")
+    built_for, built = _live_built
+    hit = bool(digest) and built_for == digest
+    if not hit:
+        built = [entry_from_mapping(raw, f"{LIVE_CATALOG_URLS[0]}#{i}") for i, raw in enumerate(raw_entries)]
+        if digest:
+            _live_built = (digest, built)
+    entries = []
+    for i, (raw, entry) in enumerate(zip(raw_entries, built)):
+        if hit and entry is not None and not _reusable(raw):
+            entry = entry_from_mapping(raw, f"{LIVE_CATALOG_URLS[0]}#{i}")
+        elif digest and entry is not None:
+            entry = entry.clone()
+        if entry is not None:
+            entries.append(entry)
+    return entries
+
+
+# The last download of this process, as (cache file, its signature, when). Profiles whose own copy expired
+# take it over instead of each downloading the same document. The window covers one gateway start.
+_SHARED_DOWNLOAD_SECONDS = 5 * 60.0
+_last_download: Optional[tuple[Path, tuple[int, int, int, int], float]] = None
+# Caches dropped by invalidate_live_cache_for_home: their next fetch downloads.
+_invalidated_caches: set[Path] = set()
+
+
+def _take_last_download(cache: Path) -> Optional[dict[str, Any]]:
+    """Another profile's fresh download, written to *cache* with that download's mtime (never younger).
+    ``None`` when there is none: too old, gone, rewritten since, or *cache* was invalidated."""
+    if _last_download is None or cache in _invalidated_caches:
+        return None
+    source, signature, at = _last_download
+    if time.monotonic() - at > _SHARED_DOWNLOAD_SECONDS:
+        return None
+    try:
+        from hermes_constants import mkdir_under_hermes_home
+        from utils import atomic_write_text, file_signature
+
+        stat = source.stat()
+        if file_signature(stat) != signature or time.time() - stat.st_mtime >= LIVE_CATALOG_TTL_SECONDS:
+            return None
+        text = source.read_text(encoding="utf-8-sig")
+        data = _parse_live_text(text)
+        mkdir_under_hermes_home(cache.parent)
+        atomic_write_text(cache, text, tmp_prefix=f"{cache.name}.tmp-")
+        os.utime(cache, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        return data
+    except Exception:
+        # Best-effort reuse: any failure (gone, rewritten, unreadable, disk full) falls back to a
+        # normal download, so the catch-all boundary logs the traceback and returns None.
+        logger.debug("Plugin catalog: could not reuse the download in %s", source, exc_info=True)
+        return None
 
 
 # Wall-clock deadline of the last failed live fetch. Without it a dead catalog host costs one
@@ -493,7 +608,7 @@ def _stale_live_cache(cache: Path) -> Optional[dict[str, Any]]:
     try:
         if not cache.is_file():
             return None
-        data = json.loads(cache.read_text(encoding="utf-8-sig"))
+        data = _parse_live_text(cache.read_text(encoding="utf-8-sig"))
         if not isinstance(data, dict):
             return None
         if time.time() - cache.stat().st_mtime > LIVE_CATALOG_MAX_STALE_SECONDS:
@@ -595,21 +710,26 @@ def fetch_live_catalog(*, force: bool = False) -> Optional[dict[str, Any]]:
     back to the in-tree catalog. A failed network attempt is remembered for
     :data:`LIVE_CATALOG_FAILURE_TTL_SECONDS` so a dead host costs one timeout per TTL window, not one
     per call (``force`` bypasses both caches)."""
-    global _live_fetch_failed_until
+    global _live_fetch_failed_until, _last_download
     cache = _live_cache_path()
     try:
         if not force and cache.is_file() and time.time() - cache.stat().st_mtime < LIVE_CATALOG_TTL_SECONDS:
-            data = json.loads(cache.read_text(encoding="utf-8-sig"))
+            data = _parse_live_text(cache.read_text(encoding="utf-8-sig"))
             _live_fetch_failed_until = 0.0
             return data
     except Exception as exc:
         logger.debug("Plugin catalog: unreadable live cache %s: %s", cache, exc)
-    if not force and time.time() < _live_fetch_failed_until:
-        return _stale_live_cache(cache)
+    if not force:
+        shared = _take_last_download(cache)
+        if shared is not None:
+            _live_fetch_failed_until = 0.0
+            return shared
+        if time.time() < _live_fetch_failed_until:
+            return _stale_live_cache(cache)
     try:
         import httpx
         from hermes_constants import mkdir_under_hermes_home
-        from utils import atomic_write_text
+        from utils import atomic_write_text, file_signature
 
         data = json.loads(_download_live_catalog(httpx))
         if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
@@ -617,9 +737,12 @@ def fetch_live_catalog(*, force: bool = False) -> Optional[dict[str, Any]]:
         mkdir_under_hermes_home(cache.parent)
         # Atomic: a concurrent reader (gateway, TUI, a second CLI) must never see a half-written
         # document, which would read as a fetch failure and start its own 60 s failure window.
-        atomic_write_text(cache, json.dumps(data), tmp_prefix=f"{cache.name}.tmp-")
+        text = json.dumps(data)
+        atomic_write_text(cache, text, tmp_prefix=f"{cache.name}.tmp-")
         _live_fetch_failed_until = 0.0
-        return data
+        _invalidated_caches.discard(cache)
+        _last_download = (cache, file_signature(cache.stat()), time.monotonic())
+        return _parse_live_text(text)
     except Exception as exc:
         logger.debug("Plugin catalog: live fetch failed: %s", exc)
         _live_fetch_failed_until = time.time() + LIVE_CATALOG_FAILURE_TTL_SECONDS
@@ -712,8 +835,7 @@ def entries_from_live_payload(data: Any) -> Optional[list[PluginCatalogEntry]]:
     raw_entries = data.get("entries")
     if not isinstance(raw_entries, list) or not raw_entries:
         return None
-    entries = [e for i, raw in enumerate(raw_entries)
-               if (e := entry_from_mapping(raw, f"{LIVE_CATALOG_URLS[0]}#{i}")) is not None]
+    entries = _live_entries(data, raw_entries)
     if not entries:
         return None
     in_tree = {e.name: e for e in load_catalog()}
@@ -746,7 +868,7 @@ def load_catalog_cached(max_age: float = LIVE_CATALOG_TTL_SECONDS) -> Optional[l
     try:
         if time.time() - cache.stat().st_mtime >= max_age:
             return None
-        data = json.loads(cache.read_text(encoding="utf-8-sig"))
+        data = _parse_live_text(cache.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None
     return entries_from_live_payload(data)
