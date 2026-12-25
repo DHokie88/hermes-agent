@@ -705,7 +705,7 @@ def test_output_cap_is_reused_only_for_the_settings_it_was_sent_with(tmp_path, m
         thread.join(timeout=5.0)
 
 
-def _run_refused_turn(tmp_path, monkeypatch, *, platform: str, refuse_attempt: int = 1):
+def _run_refused_turn(tmp_path, monkeypatch, *, platform: str, refuse_attempt: int = 1, card_env: bool = False):
     """One turn whose request stops fitting on ``refuse_attempt`` while the prepared pass runs."""
     base_msgs = _messages(24)
     threshold = int(estimate_messages_tokens_rough(base_msgs) * 1.08)
@@ -738,6 +738,8 @@ def _run_refused_turn(tmp_path, monkeypatch, *, platform: str, refuse_attempt: i
         return waited_for(self, *args, **kwargs)
 
     agent.client.chat.completions.create.side_effect = _provider
+    if card_env:  # set only for the refused turn: a worker env changes the seed turn too
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_review")
     try:
         with (
             patch("hermes_cli.middleware.apply_llm_request_middleware", side_effect=_grow),
@@ -763,6 +765,16 @@ def test_kanban_worker_waits_for_its_own_pass_and_goes_on(tmp_path, monkeypatch,
     assert summaries == [True], "the running pass was reused, not written again"
     assert res["api_calls"] == refuse_attempt
     assert agent._wait_for_prepared_pass is False
+
+
+def test_card_worker_on_cli_platform_waits_for_its_own_pass(tmp_path, monkeypatch):
+    """A card worker's agent is built with platform "cli" (gateway/session_kanban.py); its env marks it."""
+    agent, res, sent, summaries = _run_refused_turn(
+        tmp_path, monkeypatch, platform="cli", refuse_attempt=1, card_env=True,
+    )
+    assert not res.get("compression_deferred"), "the worker's run ended on its own background summary"
+    assert res["completed"] and res["final_response"] == "worker-done"
+    assert sent and sent[-1] is True, "the send that completed the turn carries the finished summary"
 
 
 def test_interactive_chat_still_ends_the_turn_softly(tmp_path, monkeypatch):

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import logging
+import os
 import time
 from typing import Any
 
@@ -311,7 +312,8 @@ def rearm_worker_for_prepared_pass(agent: Any, state: Any) -> bool:
     A kanban worker has no user who retries: the soft ``compression_deferred`` result ends its
     process and fails the run. Only when the worker's own prepared pass caused the deferral (never a
     lock held elsewhere), the next preflight waits for that pass and compresses."""
-    if agent.platform != "kanban" or not has_deferred_prepared_guard(agent):
+    # A card worker runs with platform "cli" (gateway/session_kanban.py), so the marker is its env.
+    if not (agent.platform == "kanban" or os.environ.get("HERMES_KANBAN_TASK")) or not has_deferred_prepared_guard(agent):
         return False
     refund_unsent_api_attempt(agent, state)
     agent._persist_session(state.messages, state.conversation_history)
