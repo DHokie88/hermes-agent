@@ -222,6 +222,12 @@ def test_turn_that_ends_on_a_quota_wall_books_the_reset_it_names(kanban_home, mo
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="quota", assignee="a")
         task = kb.claim_task(conn, tid)
+        # The binding ``bind_worker_context`` writes before a managed worker runs its turns:
+        # ``_record_worker_result`` books only for the run's bound worker (pid + claim lock),
+        # so a turn that ends on a quota wall is only recorded once this event exists.
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "worker_bound", {"pid": os.getpid(), "claim_lock": task.claim_lock},
+                             run_id=task.current_run_id)
     context = {"db": str(kb.kanban_db_path()), "task_id": tid, "run_id": task.current_run_id,
                "claim_lock": task.claim_lock}
     result = {"failed": True, "failure_reason": reason, "final_response": "limit",
