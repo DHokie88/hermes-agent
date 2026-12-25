@@ -125,7 +125,8 @@ def _check_dispatcher_presence(hermes_home: Optional[Path] = None) -> tuple[bool
     the root's gateway is asked first, with the root's own config.yaml: a profile that opts out of
     dispatch on purpose must not be told so while the root gateway dispatches. A profile can also run
     its OWN gateway, which dispatches when the root's does not, so the caller's home is asked next
-    with its own config. A profile served by the root multiplexer (#71211) follows the root's setting.
+    with its own config. A home served by a multiplexer (#71211) follows the config of the home the
+    multiplexer was launched from, normally the root.
 
     ``hermes_home`` names the caller's home when it is not this process's (the dashboard backend can run
     under another HERMES_HOME than the profile a request targets); CLI callers pass None.
@@ -148,7 +149,13 @@ def _check_dispatcher_presence(hermes_home: Optional[Path] = None) -> tuple[bool
             return (True, "")
         if not liveness.pid:
             continue
-        config_home = root if liveness.source == "multiplexer" else home
+        config_home = home
+        if liveness.source == "multiplexer":
+            # The process that serves this home may have been launched from a named profile; it reads that config.
+            from gateway.host_topology import host_gateway_topology
+
+            topology = host_gateway_topology()
+            config_home = (topology.home if topology else None) or root
         dispatch = _dispatch_in_gateway_setting(config_home)
         if dispatch is None:  # config unreadable: can't tell what the gateway does -> stay silent
             return (True, "")

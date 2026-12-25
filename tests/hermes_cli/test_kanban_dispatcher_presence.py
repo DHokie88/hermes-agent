@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 import gateway.status as gateway_status
+from gateway import host_rendezvous
 from hermes_cli import kanban as kanban_cli
 
 GATEWAY_RUNNING_BUT_OFF = "Gateway is running but kanban.dispatch_in_gateway=false"
@@ -151,6 +152,27 @@ def test_multiplexed_profile_follows_the_root_setting(layout, monkeypatch):
 
     assert running is False
     assert str(root / "config.yaml") in message
+
+
+@pytest.mark.parametrize("host_dispatches", [True, False])
+def test_multiplexer_hosted_by_a_named_profile_follows_that_profiles_setting(
+        layout, monkeypatch, tmp_path, host_dispatches):
+    root, _ = layout
+    host_home = root / "profiles" / "host"
+    _write_config(root, dispatch=not host_dispatches)  # the host never reads this one
+    _write_config(host_home, dispatch=host_dispatches)
+    monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path / "locks"))
+    # A real host lock and record naming this process as the multiplexer launched from host_home.
+    role = host_rendezvous.ROLE_GATEWAY
+    host_rendezvous.claim_host_lock(role)
+    try:
+        assert host_rendezvous.publish_record(role, profiles=("default", "host", "hb"), home=str(host_home))
+        running, message = kanban_cli._check_dispatcher_presence()
+    finally:
+        host_rendezvous.release_host_lock(role)
+
+    assert running is host_dispatches
+    assert (str(host_home / "config.yaml") in message) is not host_dispatches
 
 
 def test_failed_probe_claims_nothing(layout, monkeypatch):
