@@ -53,13 +53,15 @@ def host_owes_no_gateway_restart() -> bool:
     return all(runtime_outside_gateway_evidence(asdict(runtime)) for runtime in collect_runtime_inventory().runtimes)
 
 
-def startup_owes_nothing_beyond(starting_profile: str) -> bool:
-    """Read-only, startup-only: the armed marker owes nothing but the gateway starting now.
+def startup_owes_nothing_beyond(starting_profile: str, receipt: dict, pending_manual: list[dict] | None) -> bool:
+    """Read-only, startup-only: the previous update owes nothing but the gateway starting now.
 
     ``hermes gateway run`` reaches the startup hint before it registers itself, so the fleet
-    cannot yet show the very gateway the marker owes. That gateway loads the checkout on disk,
+    cannot yet show the very gateway that is owed. That gateway loads the checkout on disk,
     so its own profile cannot be serving pre-update modules: it is excused. Every other owed
     identity must be covered by a live row, and every live row must already be current at HEAD.
+    The owed set is the armed marker's inventory, else the receipt's: a checkout moved past the
+    last update without one (a local merge) leaves no marker, only a receipt naming the older SHA.
     Never clears the marker: the stored obligation stands for the next command.
     """
     from hermes_cli.update_cmd import _current_checkout_sha
@@ -68,17 +70,21 @@ def startup_owes_nothing_beyond(starting_profile: str) -> bool:
         _fleet_restart_obligation_armed,
         _marker_owed_gateways,
         _obligation_fields,
+        _receipt_owed_gateways,
     )
     from hermes_cli.update_receipt import collect_fleet_versions, row_is_external
 
-    if not _fleet_restart_obligation_armed():
-        return False
-    fields = _obligation_fields()
     target = _current_checkout_sha()
-    if fields is None or not target or fields.get("expected_sha", "").strip() != target:
+    if not target:
         return False
     try:
-        owed = _marker_owed_gateways(json.loads(fields.get("inventory", "null")))
+        if _fleet_restart_obligation_armed():
+            fields = _obligation_fields()
+            if fields is None or fields.get("expected_sha", "").strip() != target:
+                return False
+            owed = _marker_owed_gateways(json.loads(fields.get("inventory", "null")))
+        else:
+            owed = None if pending_manual is None else _receipt_owed_gateways(receipt, pending_manual)
         fleet = collect_fleet_versions()
     except Exception as exc:  # a probe failure keeps the warning, as before
         logger.debug("Startup fleet-restart probe failed; keeping warning: %s", exc, exc_info=True)

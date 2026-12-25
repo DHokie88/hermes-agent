@@ -518,7 +518,7 @@ def _warn_pending_fleet_restart_on_startup(*, starting_profile: str | None = Non
         pending_manual = retain_receipt_manual_serves(receipt)
     with suppress(Exception):
         if _update_owes_fleet_restart(receipt=receipt, pending_manual=pending_manual) and not (
-            starting_profile and startup_owes_nothing_beyond(starting_profile)
+            starting_profile and startup_owes_nothing_beyond(starting_profile, receipt, pending_manual)
         ):
             _warn_pending_fleet_restart(startup=True)
     with suppress(Exception):

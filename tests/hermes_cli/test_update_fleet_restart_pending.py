@@ -1241,3 +1241,42 @@ def test_ordinary_command_still_warns_while_no_gateway_restarted(monkeypatch, ca
 
     assert "did not restart running gateways" in capsys.readouterr().err
     assert update_cmd_fleet._fleet_restart_obligation_armed()
+
+
+def _receipt_of_finished_update(monkeypatch, *profiles):
+    """No marker armed: the last update finished, then HEAD moved on by a local merge."""
+    updated = "d" * 40
+    fleet = [{"profile": p, "pid": 42, "code_sha": updated, "state": "current"} for p in profiles]
+    receipt = {"kind": "update", "outcome": "success", "post_update": {"sha": updated}, "fleet": fleet,
+               "gateway_restart": {"restarted_services": ["hermes-gateway"]}, "plan": {"runtimes": []}}
+    monkeypatch.setattr("hermes_cli.update_receipt.read_latest_receipt", lambda: receipt)
+    _patch_marker_sha(monkeypatch, "e" * 40)
+    assert not update_cmd_fleet._fleet_restart_obligation_armed()
+
+
+def test_startup_gateway_run_silent_when_only_the_receipt_owes_it(monkeypatch, capsys):
+    _receipt_of_finished_update(monkeypatch, "default")
+    monkeypatch.setattr("hermes_cli.update_receipt.collect_fleet_versions", lambda **kwargs: [])
+
+    _start_gateway(monkeypatch, ["hermes", "gateway", "run"])
+
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(
+    ("argv", "fleet"),
+    [
+        (["hermes", "gateway", "run"], []),
+        (["hermes", "gateway", "run"], [{"profile": "coder", "pid": 43, "code_sha": "d" * 40, "state": "stale"}]),
+        (["hermes", "status"], []),
+    ],
+    ids=["other-owed-gateway-down", "other-owed-gateway-on-old-code", "ordinary-command"],
+)
+def test_receipt_owed_restart_still_warns(monkeypatch, capsys, argv, fleet):
+    _receipt_of_finished_update(monkeypatch, "default", "coder")
+    # A later local merge: the update's own restart is not proof for a gateway that is down or stale.
+    monkeypatch.setattr("hermes_cli.update_receipt.collect_fleet_versions", lambda **kwargs: fleet)
+
+    _start_gateway(monkeypatch, argv)
+
+    assert "did not restart running gateways" in capsys.readouterr().err
