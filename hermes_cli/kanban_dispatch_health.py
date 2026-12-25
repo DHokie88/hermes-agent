@@ -119,7 +119,8 @@ class DispatchHealth:
         parked = _parked(results)
         if parked:
             warnings.append(
-                f"kanban dispatcher: gave up starting {', '.join(parked)} and blocked it. {_PROFILE_ADVICE}")
+                f"kanban dispatcher: gave up starting {', '.join(parked)} and blocked it. "
+                f"`hermes kanban show <id>` has the error. {_PROFILE_ADVICE}")
         blockers: dict[str, str] = {}
         for res, pending in boards:
             blockers.update(_blockers(res, pending))

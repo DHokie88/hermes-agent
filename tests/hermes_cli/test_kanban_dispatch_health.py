@@ -26,6 +26,7 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_ops
 from hermes_cli.config import load_config
+from hermes_cli.kanban_dispatch_health import DispatchHealth
 
 TICKS = 8  # two past the six-tick health window
 ADVICE = "venv, PATH, credentials"
@@ -224,3 +225,52 @@ def test_one_full_board_does_not_excuse_a_broken_card_on_another(home, monkeypat
     _failing_spawn(monkeypatch, RuntimeError("hermes: command not found"))
     [warning] = _gateway(monkeypatch, caplog, capsys)
     assert "spawn_failed=1" in warning
+
+
+def test_a_card_whose_workspace_cannot_be_made_is_reported(home, warnings_after_ticks, monkeypatch):
+    """The other failure path: nothing was spawned because the workspace failed first."""
+    _busy()
+    broken = _ready()
+
+    def refuse(*_a, **_k):
+        raise RuntimeError("workspace gone")
+
+    monkeypatch.setattr(kbd._kbw, "resolve_workspace", refuse)
+    [warning] = warnings_after_ticks()
+    assert broken in warning and "gave up starting" in warning and "kanban show" in warning
+
+
+def _observe(*ticks):
+    """Warnings of one dispatcher that sees *ticks*, each a list of ``(result, pending)`` per board."""
+    health = DispatchHealth()
+    return [w for i, boards in enumerate(ticks) for w in health.observe(boards, 1000 + i)]
+
+
+def test_a_board_whose_tick_failed_is_stuck():
+    [warning] = _observe(*[[(None, {"t_1"})]] * TICKS)
+    assert "t_1" in warning and "tick failed" in warning
+
+
+def test_a_spawn_ends_the_streak():
+    bad = [(kbd.DispatchResult(), {"t_1"})]
+    spawned = [(kbd.DispatchResult(spawned=[("t_2", "b", "")]), {"t_1"})]
+    assert _observe(*[bad] * 5, spawned, *[bad] * 5) == []
+    assert len(_observe(*[bad] * 6)) == 1
+
+
+def test_a_crash_block_is_not_called_a_failed_start():
+    assert _observe([(kbd.DispatchResult(auto_blocked=["t_1"]), set())]) == []
+
+
+def test_elevated_memory_does_not_excuse_a_card_that_fails_to_start():
+    res = kbd.DispatchResult(memory_pressure="elevated", spawn_failed=[("t_1", "spawn_failed")])
+    [warning] = _observe(*[[(res, {"t_1"})]] * TICKS)
+    assert "spawn_failed=1" in warning and "memory_pressure=elevated" in warning
+
+
+@pytest.mark.parametrize("reason", ["transport_cooldown", "blocker_auth", "recent_success"])
+def test_a_guard_hold_that_is_no_normal_wait_is_named(reason):
+    res = kbd.DispatchResult(respawn_guarded=[("t_1", reason)])
+    [warning] = _observe(*[[(res, {"t_1"})]] * TICKS)
+    assert f"{reason}=1" in warning
+    assert (ADVICE in warning) == (reason == "blocker_auth")
