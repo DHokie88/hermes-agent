@@ -85,7 +85,7 @@ async def test_cancelled_handshake_closes_without_confirmation(monkeypatch):
 def test_linux_detach_requires_explicit_opt_in():
     assert detached.detach_enabled(SimpleNamespace(config=lambda: {'gateway': {'detached_workers': True}}))
     assert not detached.detach_enabled(SimpleNamespace(config=lambda: {'gateway': {'detached_workers': 1}}))
-    assert not detached.detach_enabled(SimpleNamespace(config=dict))
+    assert not detached.detach_enabled(SimpleNamespace(config=dict, ignore_user_config=False))
 
 
 @pytest.mark.platforms('not linux')

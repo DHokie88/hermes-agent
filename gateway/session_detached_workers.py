@@ -46,14 +46,26 @@ _LAST_RESORT_ROOT = '/tmp'  # no-tmp: ok — AF_UNIX path limit needs the short 
 _PEERCRED = struct.Struct('3i')
 
 
+def _detach_setting(config):
+    """``gateway.detached_workers`` as *config* states it; None when it does not."""
+    gateway = config.get('gateway')
+    return gateway.get('detached_workers') if isinstance(gateway, dict) else None
+
+
 def detach_enabled(policy):
-    """The frozen session config opts in (with ``managed_workers``, which routed it here)."""
+    """Whether the session's worker may outlive this gateway: its frozen config's answer, else that of
+    the config the gateway itself runs on, read now. The process is every served profile's owner, so a
+    card's assignee need not repeat the setting. A session that ignores config never opts in."""
     # Both ends authenticate with Linux SO_PEERCRED. Don't create a detached
     # reservation on a platform where the worker could never reattach.
     if sys.platform != 'linux' or not hasattr(socket, 'SO_PEERCRED'):
         return False
-    gateway = policy.config().get('gateway', {})
-    return isinstance(gateway, dict) and gateway.get('detached_workers') is True
+    setting = _detach_setting(policy.config())
+    if setting is None and not policy.ignore_user_config:
+        from gateway.run import _load_gateway_config
+        from hermes_constants import get_process_hermes_home
+        setting = _detach_setting(_load_gateway_config(get_process_hermes_home() / 'config.yaml'))
+    return setting is True
 
 
 def _fits(path):

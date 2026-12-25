@@ -1450,8 +1450,12 @@ gateway:
 - **Linux only.** The worker and the gateway check each other's identity with `SO_PEERCRED`; on
   macOS and Windows the setting is ignored.
 - **Which sessions.** Each new worker reads the option from its session's frozen launch policy:
-  editing `config.yaml` does not change sessions that already exist, and a running worker keeps
-  the mode it started with.
+  editing `config.yaml` does not change sessions whose profile sets it, and a running worker keeps
+  the mode it started with. Where the session's profile does not set it, the `config.yaml` of the
+  gateway that runs the worker decides, read when the worker starts. So a gateway that serves several
+  profiles needs the line once, in its own `config.yaml`, for every profile's Kanban cards;
+  `detached_workers: false` in a profile keeps that profile's workers attached. Sessions started
+  with `--safe-mode` or `--ignore-user-config` never detach.
 - **On restart.** A graceful restart waits for the gateway to go idle, but not for a turn whose
   worker it can hand over now: the worker is running the turn in its own systemd scope (see
   **systemd** below), has not yet sent its result, and has no Stop and no open approval or
