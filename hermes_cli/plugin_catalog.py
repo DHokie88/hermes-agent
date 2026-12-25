@@ -907,6 +907,56 @@ def load_catalog_live() -> list[PluginCatalogEntry]:
     return [dataclasses.replace(e, shipped_fallback=True) for e in load_catalog()]
 
 
+# The last merged catalog's platform entries, with the version of the content they were merged from.
+_platform_entries: tuple[Optional[tuple[str, str, str]], list[PluginCatalogEntry]] = (None, [])
+
+
+def _tree_version() -> str:
+    """Digest over the ``file_cache_version`` of every in-tree entry file."""
+    from utils import file_cache_version
+    digest = hashlib.sha256()
+    with os.scandir(get_catalog_dir()) as files:
+        for file in sorted(files, key=lambda f: f.name):
+            if file.name.lower().endswith(".yaml"):
+                digest.update(repr((file.name, file_cache_version(file.path, file.stat()))).encode())
+    return digest.hexdigest()
+
+
+def _merged_version(*, allow_network: bool) -> Optional[tuple[str, str, str]]:
+    """What the merged catalog of the active home depends on: its cached document's bytes, the in-tree files
+    and the running version (``default: ">=X"``). ``None`` when only a fetch can tell: no fresh cached copy
+    and, with *allow_network*, no download of another profile to take over."""
+    from hermes_cli.plugins_manifest import running_hermes_version
+    if _update_catalog.get() is not None:
+        return None
+    cache = _live_cache_path()
+    if live_cache_signature() is None and (not allow_network or _take_last_download(cache) is None):
+        return None
+    try:
+        return hashlib.sha256(cache.read_bytes()).hexdigest(), _tree_version(), str(running_hermes_version())
+    except OSError:
+        return None
+
+
+def load_platform_entries(*, allow_network: bool) -> list[PluginCatalogEntry]:
+    """The catalog's ``category: platform`` entries: :func:`load_catalog_live`, or without *allow_network* the
+    fresh on-disk cache, else the in-tree catalog. A gateway start asks once per served profile, and merging
+    thousands of entries each time (plus the garbage collections that sets off) held every bot back: a home
+    whose copy has the same content as the last one gets copies of that answer."""
+    global _platform_entries
+    version = _merged_version(allow_network=allow_network)
+    kept_for, kept = _platform_entries
+    if version is not None and version == kept_for:
+        return [entry.clone() for entry in kept]
+    merged = load_catalog_live() if allow_network else load_catalog_cached()
+    fallback = merged is None or any(entry.shipped_fallback for entry in merged)
+    platforms = [entry for entry in (load_catalog() if merged is None else merged) if entry.category == "platform"]
+    # Not kept: an answer without the cached document, or one whose sources changed while it was built.
+    if version is not None and not fallback and version == _merged_version(allow_network=False):
+        _platform_entries = (version, [entry.clone() for entry in platforms])
+    return platforms
+
+
 # Curated display fields a published doc older than the field does not carry. ``generated_at`` is the
 # docs build time, not the content time, so a rebuild of an older catalog outranks a checkout that added
 # the field; a doc that has the key (even ``false``) decides.

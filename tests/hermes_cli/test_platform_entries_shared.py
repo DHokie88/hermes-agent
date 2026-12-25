@@ -1,0 +1,97 @@
+"""Gateway start looks for missing platform plugins once per served profile: the catalog is merged once per
+unchanged content, and each profile still gets the answer of its own copy."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+
+import pytest
+
+from hermes_cli import catalog_platforms
+from hermes_cli import plugin_catalog as pc
+
+
+def _raw(name, env, **extra):
+    return {"name": name, "repo": f"https://github.com/fx/{name}", "sha": "a" * 40, "description": "d",
+            "maintainer": "m", "category": "platform", "capabilities": {"requires_env": [env]}, **extra}
+
+
+@pytest.fixture
+def merges(tmp_path, monkeypatch):
+    """The in-tree catalog holds ``treechat``; the list grows by one for every whole-catalog merge."""
+    tree = tmp_path / "plugin-catalog"
+    tree.mkdir()
+    (tree / "treechat.yaml").write_text(json.dumps(_raw("treechat", "TREE_TOKEN")), encoding="utf-8")
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tree)
+    monkeypatch.setattr(pc, "_in_tree_catalog_time", None)
+    monkeypatch.setattr(pc, "_last_download", None)
+    monkeypatch.setattr(pc, "_platform_entries", (None, []), raising=False)  # one test = one process start
+    monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)
+    calls: list[int] = []
+    real = pc.entries_from_live_payload
+    monkeypatch.setattr(pc, "entries_from_live_payload", lambda data: calls.append(1) or real(data))
+    return calls
+
+
+@pytest.fixture
+def pending(tmp_path, monkeypatch):
+    """``pending(home name, document)``: the platform plugins that home has credentials for but not installed."""
+    for name in ("CHAT_TOKEN", "OTHER_TOKEN", "TREE_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+
+    def run(name, *entries, age=0.0):
+        home = tmp_path / name
+        cache = home / "cache" / "plugin-catalog.json"
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        (home / ".env").write_text("CHAT_TOKEN=a\nOTHER_TOKEN=b\nTREE_TOKEN=c\n", encoding="utf-8")
+        cache.write_text(json.dumps({"entries": list(entries), "removed": []}), encoding="utf-8")
+        os.utime(cache, (time.time() - age,) * 2)
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        return catalog_platforms.pending_entries(home)
+
+    return run
+
+
+def test_profiles_with_the_same_catalog_share_one_merge(merges, pending):
+    chat, tool = _raw("chat", "CHAT_TOKEN"), _raw("tool", "CHAT_TOKEN", category="tools")
+    first = pending("a", chat, tool)
+    first[0].capabilities.requires_env.append("SPOILED")  # one profile's change stays its own
+    for name in ("b", "c", "d"):
+        assert [(e.name, e.capabilities.requires_env) for e in pending(name, chat, tool)] == [("chat", ["CHAT_TOKEN"])]
+    assert len(merges) == 1
+
+    # A profile whose own copy differs gets its own answer, also right after the shared one.
+    assert [e.name for e in pending("e", chat, _raw("other", "OTHER_TOKEN"))] == ["chat", "other"]
+    assert [e.name for e in pending("f", chat, tool)] == ["chat"]
+
+
+def test_a_changed_in_tree_entry_is_seen(merges, pending, monkeypatch):
+    monkeypatch.setattr(pc, "_in_tree_catalog_time", time.time())  # the checkout is newer than the document
+    tree_file = pc.get_catalog_dir() / "treechat.yaml"
+    published = _raw("treechat", "TREE_TOKEN", sha="b" * 40)
+
+    def shas(name):
+        document = {"entries": [published], "removed": [], "generated_at": "2020-01-01T00:00:00Z"}
+        pending(name)
+        cache = pc._live_cache_path()
+        cache.write_text(json.dumps(document), encoding="utf-8")
+        return [e.sha for e in catalog_platforms.pending_entries(cache.parent.parent)]
+
+    assert shas("a") == ["a" * 40]
+    tree_file.write_text(json.dumps(_raw("treechat", "TREE_TOKEN", sha="c" * 40)), encoding="utf-8")  # same size
+    assert shas("b") == ["c" * 40]
+
+
+def test_an_expired_copy_is_never_answered_from_the_kept_entries(merges, pending, monkeypatch):
+    chat = _raw("chat", "CHAT_TOKEN")
+    assert [e.name for e in pending("a", chat)] == ["chat"]
+    fetched = json.dumps({"entries": [_raw("other", "OTHER_TOKEN")], "removed": []}).encode()
+    downloads: list[int] = []
+    monkeypatch.setattr(pc, "_download_live_catalog", lambda _httpx: downloads.append(1) or fetched)
+    monkeypatch.setattr(pc, "_live_fetch_failed_until", 0.0)
+    for name in ("b", "c", "d"):
+        assert [e.name for e in pending(name, chat, age=7 * 3600)] == ["other"]
+    assert len(downloads) == 1
+    assert len(merges) == 3  # the first copy, the download, and the first profile that took it over

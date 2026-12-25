@@ -56,13 +56,10 @@ def _served_env(home: Path) -> set[str]:
 
 
 def _catalog_entries(*, allow_network: bool) -> list:
-    """Live catalog when unattended network fetches are allowed; otherwise the fresh on-disk cache
-    or in-tree catalog with zero network I/O."""
-    from hermes_cli.plugin_catalog import load_catalog, load_catalog_cached, load_catalog_live
-    if allow_network:
-        return load_catalog_live()
-    cached = load_catalog_cached()
-    return cached if cached is not None else load_catalog()
+    """Platform entries of the live catalog when unattended network fetches are allowed; otherwise of the
+    fresh on-disk cache or in-tree catalog with zero network I/O."""
+    from hermes_cli.plugin_catalog import load_platform_entries
+    return load_platform_entries(allow_network=allow_network)
 
 
 def _left_core_env() -> set[str]:
