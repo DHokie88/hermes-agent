@@ -203,3 +203,12 @@ def test_no_summary_is_prepared_or_waited_for_when_pruning_will_do():
     done.join(20)
     assert not done.is_alive() and running.cancelled.is_set() and c.prepared_compaction._pending is None
     assert c._last_compression_telemetry["method"] == "deterministic_prune"
+
+
+def test_an_idle_or_message_count_compaction_still_summarizes_though_pruning_would_settle_it():
+    # Below the trigger the caller asked for a summary (idle, message count): pruning alone is not enough then.
+    c, msgs = _compressor(), _session()
+    with _summary_model() as model:
+        out = c.compress(msgs, current_tokens=c.threshold_tokens - 1_000)
+    assert model.call_count
+    assert any(m.get(COMPRESSED_SUMMARY_METADATA_KEY) for m in out)
