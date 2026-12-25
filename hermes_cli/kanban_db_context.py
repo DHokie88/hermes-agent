@@ -250,12 +250,14 @@ def _ctx_comments(lines: list[str], comments: list[Comment], task_id: str, now: 
 def render_worker_context(
     conn: sqlite3.Connection, task: Task, *, compact: bool = False, other_cards: bool = True,
     beside_fields: bool = False, first_message: Optional[FirstMessage] = None,
+    fields_marked: bool = False,
 ) -> str:
     """The whole context, or over the tool-result limit (or *compact*) the same sections with their fields capped.
 
     *beside_fields* is for ``kanban_show``, whose answer already holds the body, comments and runs
     uncut: those sections are left out, so each text is in the answer once. So is, by name, a section the
-    asking worker's *first_message* already holds."""
+    asking worker's *first_message* already holds. *fields_marked* says the caller already marked a body or
+    comment with ``IN_FIRST_MESSAGE``; the explanation line comes only when something was really marked."""
     from tools.results import DEFAULT_RESULT_SIZE_CHARS
     # One clock reading so every relative age in this rendering agrees.
     now = int(time.time())
@@ -283,7 +285,7 @@ def render_worker_context(
         section(_ctx_parent_results, conn, task.id, now, capped)
         if other_cards:
             section(_ctx_role_history, conn, task, now)
-        if first_message:
+        if first_message and (kept or fields_marked):
             lines.append(f"Texts marked {IN_FIRST_MESSAGE}" + "".join(f" and the section '{name}'" for name in kept)
                          + " are unchanged since your first message. If that message has been summarized since, "
                          "call kanban_show again: it then returns them whole.")

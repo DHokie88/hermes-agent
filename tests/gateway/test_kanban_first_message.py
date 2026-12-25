@@ -8,6 +8,7 @@ from agent.delegation_context import delegated_child_context
 from gateway import session_kanban
 from hermes_cli import kanban_db as kb
 from hermes_cli.kanban_db_connect import connect_closing
+from hermes_cli.kanban_first_message import IN_FIRST_MESSAGE
 from tools import kanban_tools
 
 BODY = "CARD-BODY " + "b" * 200 + "\n\nLAST STEP"
@@ -92,4 +93,29 @@ def test_show_returns_what_the_first_message_no_longer_holds(card):
         out, shown = _show()
         assert shown["comments"][0]["body"] == COMMENT and "PARENT-RESULT" in out
         assert "first message" not in out
+    run(turn)
+
+
+def test_mark_line_present_when_a_text_is_marked(card):
+    _tid, run = card
+
+    def turn(message):
+        _out, shown = _show()
+        assert shown["task"]["body"] == IN_FIRST_MESSAGE  # the body was really marked
+        assert f"Texts marked {IN_FIRST_MESSAGE}" in shown["worker_context"]
+    run(turn)
+
+
+def test_no_mark_line_when_nothing_is_marked(card):
+    tid, run = card
+
+    def turn(message):
+        # Everything the first message held is changed since, so nothing may be marked.
+        with connect_closing() as conn, kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET body = ? WHERE id = ?", (BODY + " EDITED", tid))
+            conn.execute("UPDATE task_comments SET body = ? WHERE task_id = ?", (COMMENT + " EDITED", tid))
+            conn.execute("UPDATE task_runs SET summary = 'CHANGED-SUMMARY'")
+        _out, shown = _show()
+        assert shown["task"]["body"] == BODY + " EDITED"  # the body came back whole, unmarked
+        assert "Texts marked" not in shown["worker_context"]
     run(turn)

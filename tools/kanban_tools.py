@@ -724,14 +724,19 @@ def _dated(obj: Any, names: tuple[str, ...], ts: int) -> dict[str, Any]:
     return {**_fields(obj, names), "at": _ctx_stamp(ts, int(time.time()))}
 
 
-def _mark_first_message_texts(first: FirstMessage, task: Any, comments: list, shown: dict[str, Any]) -> None:
-    """The worker's own card: a body or comment its first message still holds unchanged is only marked."""
+def _mark_first_message_texts(first: FirstMessage, task: Any, comments: list, shown: dict[str, Any]) -> bool:
+    """The worker's own card: a body or comment its first message still holds unchanged is only marked.
+    Returns whether any of them was marked."""
+    marked = False
     if len(task.body or "") > len(IN_FIRST_MESSAGE) and first.holds_body(task.title, task.body):
         shown["task"]["body"] = IN_FIRST_MESSAGE
+        marked = True
     for comment, entry in zip(comments, shown["comments"]):
         if (len(comment.body or "") > len(IN_FIRST_MESSAGE)
                 and first.holds(comment_entry(comment, comment.created_at, comment.body.strip()))):
             entry["body"] = IN_FIRST_MESSAGE
+            marked = True
+    return marked
 
 
 def _folded_events(events: list) -> list[dict[str, Any]]:
@@ -798,9 +803,10 @@ def _handle_show(args: dict, **kw) -> str:
                 f"`hermes kanban show {tid} --json` lists every event")
         # Only what the fields above do not hold: parent results, attachments, the assignee's recent work.
         first = FirstMessage(tid)
-        _mark_first_message_texts(first, task, comments, shown)
+        fields_marked = _mark_first_message_texts(first, task, comments, shown)
         shown["worker_context"] = render_worker_context(
-            conn, task, other_cards=scope == "all", beside_fields=True, first_message=first)
+            conn, task, other_cards=scope == "all", beside_fields=True, first_message=first,
+            fields_marked=fields_marked)
         return json.dumps(shown)
 
 
