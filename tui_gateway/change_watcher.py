@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
     def profile_name_for_home(home: Path) -> str | None: ...
     def _launch_home() -> Path: ...
+    def _active_config_path() -> Path: ...
     def _event_frame(event_type: str, session_id: str, payload: dict) -> dict: ...
     def _broadcast_global_event(event_type: str, payload: dict, *, skip: set | None = None) -> None: ...
 
@@ -162,10 +163,15 @@ def _files_sig(paths) -> tuple:
 
 def _skin_sig() -> tuple[str, float | None]:
     """(active skin name, its user-file mtime). Built-ins have no file, so only
-    their name moves; a user skin's mtime lets an in-place color edit repaint too."""
+    their name moves; a user skin's mtime lets an in-place color edit repaint too. Read for every served
+    home on every 0.5 s pass, so from the display section alone, never a copy of the whole config."""
+    from hermes_cli.config_effective import load_user_display_section
     from hermes_cli.skin_engine import configured_skin_name
 
-    name = configured_skin_name(_load_cfg())
+    display = None
+    with contextlib.suppress(Exception):  # health: allow BLE001 -- an unreadable config is the default skin, as in _load_cfg
+        display = load_user_display_section(_active_config_path())
+    name = configured_skin_name({"display": display})
     try:
         return name, (_watcher_home() / "skins" / f"{name}.yaml").stat().st_mtime
     except OSError:

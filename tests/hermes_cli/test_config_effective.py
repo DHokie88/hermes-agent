@@ -12,7 +12,7 @@ import pytest
 import hermes_yaml as yaml
 from agent.runtime_scope import bind_profile_scope
 from hermes_cli.config import cfg_get
-from hermes_cli.config_effective import load_root_config, load_user_config_effective
+from hermes_cli.config_effective import load_root_config, load_user_config_effective, load_user_display_section
 
 
 @pytest.fixture
@@ -36,6 +36,7 @@ def _reset_caches():
     cfg._LOAD_CONFIG_CACHE.clear()
     cfg._RAW_CONFIG_CACHE.clear()
     config_effective._EFFECTIVE_CACHE.clear()
+    config_effective._DISPLAY_CACHE.clear()
     config_effective._LAST_GOOD_USER_RAW.clear()
     config_effective._RAW_RECOVERED.clear()
     managed_scope.invalidate_managed_cache()
@@ -407,3 +408,63 @@ def test_raw_last_good_warns_defaults_once_when_no_last_good_exists(homes, capsy
     err = capsys.readouterr().err
     assert "default settings" in err
     assert err.count("⚠️  hermes config:") == 1
+
+
+def _replace(path, body):
+    """What a config writer in another process does: a new file, no in-process cache touched."""
+    fresh = path.with_name(f"{path.name}.new")
+    fresh.write_text(textwrap.dedent(body), encoding="utf-8")
+    os.replace(fresh, path)
+
+
+def test_the_display_section_follows_every_source_of_the_effective_config(homes, monkeypatch):
+    """The remembered section must be the effective config's own at every read: after a user or managed
+    write, after a ``${VAR}`` in either section moved, and through a torn write and its repair."""
+    home, managed = homes
+    user = home / "config.yaml"
+
+    def same():
+        section = load_user_display_section(user)
+        assert section == load_user_config_effective(user).get("display")
+        return (section or {}).get("skin")
+
+    assert same() is None  # no file at all
+    _replace(user, "display:\n  skin: ares\n")
+    assert [same(), same()] == ["ares", "ares"]
+    _replace(user, "display:\n  skin: mono\n")
+    assert same() == "mono"
+    monkeypatch.setenv("FIXTURE_SKIN", "slate")
+    _replace(user, "display:\n  skin: ${FIXTURE_SKIN}\n")
+    assert [same(), same()] == ["slate", "slate"]
+    monkeypatch.setenv("FIXTURE_SKIN", "poseidon")
+    assert same() == "poseidon"
+    _replace(managed / "config.yaml", "display:\n  skin: ${FIXTURE_MANAGED_SKIN}\n")
+    monkeypatch.setenv("FIXTURE_MANAGED_SKIN", "sisyphus")
+    assert [same(), same()] == ["sisyphus", "sisyphus"]
+    monkeypatch.setenv("FIXTURE_MANAGED_SKIN", "charizard")
+    assert same() == "charizard"
+    (managed / "config.yaml").unlink()
+    assert same() == "poseidon"
+    _replace(user, "display: [\n")
+    assert same() == "poseidon"  # mid-edit: the last good config
+    _replace(user, "display:\n  skin: ares\n")
+    assert same() == "ares"
+
+
+def test_a_display_value_that_moved_during_the_read_is_not_remembered(homes, monkeypatch):
+    """The refs are remembered with the values the section was expanded from, not with those of a moment
+    later: a value rotated in between would otherwise pin the old section."""
+    from hermes_cli import config_effective
+    home, _managed = homes
+    monkeypatch.setenv("FIXTURE_SKIN", "ares")
+    _replace(home / "config.yaml", "display:\n  skin: ${FIXTURE_SKIN}\n")
+    real = config_effective.load_user_config_effective
+
+    def rotated_right_after(path):
+        config = real(path)
+        monkeypatch.setenv("FIXTURE_SKIN", "mono")
+        return config
+
+    monkeypatch.setattr(config_effective, "load_user_config_effective", rotated_right_after)
+    load_user_display_section(home / "config.yaml")
+    assert load_user_display_section(home / "config.yaml") == {"skin": "mono"}

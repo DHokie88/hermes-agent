@@ -108,6 +108,7 @@ def _evict_caches(path_key: Optional[str], *, keep_lkg: bool = False) -> None:
         _config._RAW_CONFIG_CACHE,
         _config._LOAD_CONFIG_CACHE,
         config_effective._EFFECTIVE_CACHE,
+        config_effective._DISPLAY_CACHE,
         config_effective._RAW_RECOVERED,
         config_strict_read._STRICT_READ_CACHE,
         config_read_errors._CONFIG_PARSE_FAILURES,

@@ -195,17 +195,20 @@ def test_config_store_invalidate_and_clear_all_caches(tmp_path, monkeypatch):
     store.read(ConfigLayer.EFFECTIVE)
     store.read(ConfigLayer.RAW, on_error=OnReadError.EMPTY)
     store.read(ConfigLayer.RAW, on_error=OnReadError.RAISE)
+    config_effective.load_user_display_section(config_file)
 
     path_key = str(config_file)
     assert path_key in cfg._LOAD_CONFIG_CACHE
     assert path_key in cfg._RAW_CONFIG_CACHE
     assert path_key in config_effective._EFFECTIVE_CACHE
+    assert path_key in config_effective._DISPLAY_CACHE
     assert path_key in config_strict_read._STRICT_READ_CACHE
 
     store.invalidate()
     assert path_key not in cfg._LOAD_CONFIG_CACHE
     assert path_key not in cfg._RAW_CONFIG_CACHE
     assert path_key not in config_effective._EFFECTIVE_CACHE
+    assert path_key not in config_effective._DISPLAY_CACHE
     assert path_key not in config_strict_read._STRICT_READ_CACHE
 
 

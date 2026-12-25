@@ -38,6 +38,9 @@ _LAST_GOOD_USER_RAW: dict[str, dict[str, Any]] = {}
 # path -> (*user_signature, *managed_signature, effective, env_snapshot, root_is_mapping);
 # see utils.file_signature.
 _EFFECTIVE_CACHE: dict[str, tuple[Any, ...]] = {}
+# path -> (*user_signature, *managed_signature, display section, env_snapshot of that section);
+# see load_user_display_section.
+_DISPLAY_CACHE: dict[str, tuple[Any, ...]] = {}
 # path -> (failed_file_signature, recovered_raw); caches parse-failure recovery for
 # load_user_config_raw_last_good so a broken file isn't re-parsed / re-globbed on every read.
 _RAW_RECOVERED: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
@@ -214,6 +217,32 @@ def load_user_config_effective(config_path: Optional[Path] = None, *, fail_close
         # the active home still writes its last-good copy.
         _store_effective_cache(path_key, cache_sig, effective, env_snapshot, root_is_mapping, recovered, backup)
         return effective
+
+
+@one_override_scope_per_read
+def load_user_display_section(config_path: Path) -> Any:
+    """``load_user_config_effective(config_path).get("display")`` for a poller that asks many times a
+    second about every served profile. While the user and managed files keep their signatures and the
+    ``${VAR}`` refs *inside this section* their values, the remembered section is returned: the whole
+    config is not copied, and refs elsewhere in it (a provider's key) do not have a secondary profile's
+    secret scope built to compare them. The result is shared: never mutate."""
+    path_key = str(config_path)
+    cache_sig = None
+    if worker_config_snapshot() is None and not user_config_ignored():
+        cache_sig = _config._load_config_cache_sig(config_path)[1]
+        hit = versioned_cache_entry(_DISPLAY_CACHE, path_key, cache_sig)
+        if hit is not None and env_snapshot_current(hit[1]):
+            return hit[0]
+    display = load_user_config_effective(config_path).get("display")
+    # Remembered only from a cached, so cleanly parsed, read. Its own env values are the ones taken before
+    # the expansion: a value that moved meanwhile must read as changed on the next call.
+    entry = versioned_cache_entry(_EFFECTIVE_CACHE, path_key, cache_sig)
+    if cache_sig is not None and entry is not None:
+        refs = _config._env_ref_snapshot(load_user_config_raw_last_good(config_path).get("display"))
+        _config._env_ref_snapshot((managed_scope.load_managed_config() or {}).get("display"), refs)
+        if refs.keys() <= entry[1].keys():
+            _DISPLAY_CACHE[path_key] = (*cache_sig, entry[0].get("display"), {name: entry[1][name] for name in refs})
+    return display
 
 
 def load_user_config_raw_last_good(

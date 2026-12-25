@@ -338,6 +338,26 @@ def _counted(monkeypatch, module, name):
     return calls
 
 
+def test_idle_skin_pass_does_not_load_every_served_config(served_homes, monkeypatch):
+    from hermes_cli import config_effective
+    homes, tab, _events = served_homes
+    server._broadcast_skin_if_changed()  # first sight
+    tab.skins.clear()
+
+    loads = _counted(monkeypatch, config_effective, "load_user_config_effective")
+    for _ in range(_PASSES):
+        server._broadcast_skin_if_changed()
+    # A file younger than 2 s is signed by its content too, so each may be read once more as it settles.
+    assert len(loads) <= _HOMES + 1
+    assert tab.skins == []
+
+    fresh = homes[3] / "config.yaml.new"
+    fresh.write_text("display:\n  skin: mono\n", encoding="utf-8")
+    os.replace(fresh, homes[3] / "config.yaml")
+    server._broadcast_skin_if_changed()  # the very next pass
+    assert tab.skins == [("bot3", "mono")]
+
+
 def test_idle_pass_does_not_rebuild_every_store_scope(served_homes, monkeypatch):
     import persistence_assembly
     from persistence_assembly import open_persistence, profile_scope
