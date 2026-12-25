@@ -19,7 +19,8 @@ from agent.delegation_context import owned_kanban_task
 from agent.live_route import live_route
 from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
-from hermes_cli.kanban_db_context import _ctx_stamp
+from hermes_cli.kanban_db_context import _ctx_stamp, comment_entry, render_worker_context
+from hermes_cli.kanban_first_message import IN_FIRST_MESSAGE, FirstMessage
 from hermes_cli.kanban_read_scope import route_reads_board
 from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
@@ -723,6 +724,16 @@ def _dated(obj: Any, names: tuple[str, ...], ts: int) -> dict[str, Any]:
     return {**_fields(obj, names), "at": _ctx_stamp(ts, int(time.time()))}
 
 
+def _mark_first_message_texts(first: FirstMessage, task: Any, comments: list, shown: dict[str, Any]) -> None:
+    """The worker's own card: a body or comment its first message still holds unchanged is only marked."""
+    if len(task.body or "") > len(IN_FIRST_MESSAGE) and first.holds_body(task.title, task.body):
+        shown["task"]["body"] = IN_FIRST_MESSAGE
+    for comment, entry in zip(comments, shown["comments"]):
+        if (len(comment.body or "") > len(IN_FIRST_MESSAGE)
+                and first.holds(comment_entry(comment, comment.created_at, comment.body.strip()))):
+            entry["body"] = IN_FIRST_MESSAGE
+
+
 def _folded_events(events: list) -> list[dict[str, Any]]:
     """Consecutive heartbeats of one run with the same payload become one entry with ``count`` and
     ``last_at``; ``created_at`` stays the first one's."""
@@ -768,6 +779,7 @@ def _handle_show(args: dict, **kw) -> str:
         })
     with _board(args.get("board")) as (kb, conn):
         task = _existing_task(kb, conn, tid)
+        comments = kb.list_comments(conn, tid)
         shown = {
             "task": _fields(task, _TASK_FIELDS),
             "parents": kb.parent_ids(conn, tid),
@@ -776,7 +788,7 @@ def _handle_show(args: dict, **kw) -> str:
             "unsatisfied_parents": [
                 {"id": pid, "status": status} for pid, status in kb.unsatisfied_parents(conn, tid)],
             "children": kb.child_ids(conn, tid),
-            "comments": [_dated(c, _COMMENT_FIELDS, c.created_at) for c in kb.list_comments(conn, tid)],
+            "comments": [_dated(c, _COMMENT_FIELDS, c.created_at) for c in comments],
             "runs": [_dated(r, _RUN_FIELDS, r.started_at) for r in kb.list_runs(conn, tid)]}
         events = _folded_events(kb.list_events(conn, tid))
         shown["events"] = events[-50:]
@@ -785,8 +797,10 @@ def _handle_show(args: dict, **kw) -> str:
                 f"{len(events) - 50} earlier event entries not shown; "
                 f"`hermes kanban show {tid} --json` lists every event")
         # Only what the fields above do not hold: parent results, attachments, the assignee's recent work.
-        shown["worker_context"] = kb.build_worker_context(
-            conn, tid, other_cards=scope == "all", beside_fields=True)
+        first = FirstMessage(tid)
+        _mark_first_message_texts(first, task, comments, shown)
+        shown["worker_context"] = render_worker_context(
+            conn, task, other_cards=scope == "all", beside_fields=True, first_message=first)
         return json.dumps(shown)
 
 

@@ -12,12 +12,14 @@ import json
 import os
 import sqlite3
 import time
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import hermes_cli.kanban_db as _kb
+from hermes_cli.kanban_first_message import IN_FIRST_MESSAGE
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Attachment, Comment, Task
+    from hermes_cli.kanban_first_message import FirstMessage
 
 # render_worker_context() renders every field whole. Only a context over the tool-result limit is rendered
 # again with the per-field caps below, sized for a ~100k-char prompt with headroom.
@@ -220,6 +222,15 @@ def _ctx_role_history(lines: list[str], conn: sqlite3.Connection, task: Task, no
     lines.append("")
 
 
+def comment_entry(c: Comment, now: int, body: str) -> str:
+    # Render author with explicit "comment from worker" framing so operator-controlled HERMES_PROFILE
+    # values like "hermes-system" or "operator" can't be misread by the next worker as a system
+    # directive above the (attacker-influenceable) comment body. Defense-in-depth — the LLM-controlled
+    # author-forgery surface was already closed in #22435. See #22452.
+    safe_author = (c.author or "").replace("`", "")
+    return f"comment from worker `{safe_author}` at {_ctx_stamp(c.created_at, now)}:\n{body}"
+
+
 def _ctx_comments(lines: list[str], comments: list[Comment], task_id: str, now: int, capped: bool) -> None:
     """Newest ``_CTX_MAX_COMMENTS`` comments. The explicit "comment from
     worker" framing stops an operator-controlled HERMES_PROFILE like
@@ -232,24 +243,19 @@ def _ctx_comments(lines: list[str], comments: list[Comment], task_id: str, now: 
     if omitted_note:
         lines.append(omitted_note)
     for c in shown:
-        # Render author with explicit "comment from worker" framing so operator-controlled HERMES_PROFILE
-        # values like "hermes-system" or "operator" can't be misread by the next worker as a system
-        # directive above the (attacker-influenceable) comment body. Defense-in-depth — the LLM-controlled
-        # author-forgery surface was already closed in #22435. See #22452.
-        safe_author = (c.author or "").replace("`", "")
-        lines.append(f"comment from worker `{safe_author}` at {_ctx_stamp(c.created_at, now)}:")
-        lines.append(_ctx_cap(c.body, task_id, capped, _CTX_MAX_COMMENT_BYTES))
+        lines.append(comment_entry(c, now, _ctx_cap(c.body, task_id, capped, _CTX_MAX_COMMENT_BYTES)))
         lines.append("")
 
 
 def render_worker_context(
     conn: sqlite3.Connection, task: Task, *, compact: bool = False, other_cards: bool = True,
-    beside_fields: bool = False,
+    beside_fields: bool = False, first_message: Optional[FirstMessage] = None,
 ) -> str:
     """The whole context, or over the tool-result limit (or *compact*) the same sections with their fields capped.
 
     *beside_fields* is for ``kanban_show``, whose answer already holds the body, comments and runs
-    uncut: those sections are left out, so each text is in the answer once."""
+    uncut: those sections are left out, so each text is in the answer once. So is, by name, a section the
+    asking worker's *first_message* already holds."""
     from tools.results import DEFAULT_RESULT_SIZE_CHARS
     # One clock reading so every relative age in this rendering agrees.
     now = int(time.time())
@@ -261,12 +267,26 @@ def render_worker_context(
             lines.append("The body, comment thread and prior attempts are not repeated here: read them in "
                          "this answer's task.body, comments and runs.")
             lines.append("")
-        _ctx_attachments(lines, _kb.list_attachments(conn, task.id))
+        kept: list[str] = []
+
+        def section(write: Callable[..., None], *args: Any) -> None:
+            part: list[str] = []
+            write(part, *args)
+            if part and first_message and first_message.holds("\n".join(part)):
+                kept.append(part[0].removeprefix("## "))
+            else:
+                lines.extend(part)
+
+        section(_ctx_attachments, _kb.list_attachments(conn, task.id))
         if not beside_fields:
             _ctx_prior_attempts(lines, conn, task.id, now, capped)
-        _ctx_parent_results(lines, conn, task.id, now, capped)
+        section(_ctx_parent_results, conn, task.id, now, capped)
         if other_cards:
-            _ctx_role_history(lines, conn, task, now)
+            section(_ctx_role_history, conn, task, now)
+        if first_message:
+            lines.append(f"Texts marked {IN_FIRST_MESSAGE}" + "".join(f" and the section '{name}'" for name in kept)
+                         + " are unchanged since your first message. If that message has been summarized since, "
+                         "call kanban_show again: it then returns them whole.")
         if not beside_fields:
             _ctx_comments(lines, _kb.list_comments(conn, task.id), task.id, now, capped)
         return "\n".join(lines).rstrip() + "\n"

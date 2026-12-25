@@ -461,6 +461,8 @@ def _run_task_turns(agent, frame, history, context):
     if missing and not loaded:
         raise ValueError('kanban_skills_unavailable')
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
+    from hermes_cli.kanban_first_message import note_first_message
+    note_first_message(context['task_id'], context['goal_text'], context['context'])
     result = _run_card_turn(agent, context, prompt, history, turn_author=KANBAN_TURN_AUTHOR)
 
     def recover(nudge):

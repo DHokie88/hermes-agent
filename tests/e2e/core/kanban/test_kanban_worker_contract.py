@@ -5,6 +5,7 @@
   completion refused), never silently dropped while the card reads as delivered (#120647).
 * ``--skill`` pins: a pin that resolves reaches the model on the worker's first request; a pin that
   no longer resolves must not kill the dispatcher-owned worker before its session starts (#119619).
+* The card's text is in the worker's first message; its own ``kanban_show`` does not send it again.
 
 Verdicts come from kanban.db rows, files on disk and the provider's request log.
 """
@@ -182,5 +183,30 @@ def test_worker_with_unresolvable_pinned_skill_still_starts_its_session(tmp_path
                     raise KnownGap(f"worker died before its session (exits={exits}); board:\n{board.diag(tid)}")
             assert SKILL_MARK not in str(srv.main_requests()[0]["messages"]), "removed skill still loaded"
             assert board.task(tid)["status"] == "done", board.diag(tid)
+        finally:
+            board.kill_workers()
+
+
+# first message --------------------------------------------------------------------------------
+
+
+def test_card_text_reaches_the_model_once(tmp_path) -> None:
+    body = "E2E_CARD_BODY_91c4 " + "do the thing. " * 20
+
+    def responder(rec: dict):
+        done = sum(m.get("role") == "tool" for m in rec["body"]["messages"])
+        return [ToolCall("kanban_show", {}), ToolCall("kanban_complete", {"summary": "read"}), Text("done")][min(done, 2)]
+
+    with FakeLLMServer(responder) as srv:
+        board = Board(tmp_path, srv.base_url)
+        try:
+            tid = board.create("one copy card", "--body", body)
+            _run_one_card(board, tid)
+            assert board.task(tid)["status"] == "done", board.diag(tid)
+            first, second = srv.main_requests()[:2]
+            assert str(first["messages"]).count("E2E_CARD_BODY_91c4") == 1
+            shown = json.loads(second["messages"][-1]["content"])
+            assert shown["task"]["id"] == tid
+            assert str(second["messages"]).count("E2E_CARD_BODY_91c4") == 1, shown["task"]["body"]
         finally:
             board.kill_workers()
