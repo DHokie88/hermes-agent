@@ -18,8 +18,10 @@ from unittest.mock import patch
 
 import pytest
 
+from agent.secret_scope import get_secret, set_multiplex_active
 from gateway import run_mcp_shutdown
 from gateway.run import _profile_runtime_scope
+from hermes_constants import get_hermes_home
 from tests.tools.mcp.fixtures import reset_mcp_state
 
 REPO = Path(__file__).resolve().parents[2]
@@ -71,6 +73,36 @@ async def test_thirty_profiles_one_stuck_server_ends_in_budget_and_last_pass_run
     # every other profile's server was closed under its own scope
     closed_scopes = {c["scope"] for c in calls if c["scope"] is not None}
     assert len(closed_scopes) >= 29, f"only {len(closed_scopes)} profiles were visited"
+
+
+@pytest.mark.asyncio
+async def test_each_pass_reads_its_own_profile_and_the_last_pass_the_launch_profile(tmp_path, monkeypatch):
+    """Multiplexed, stopped from inside one profile's scope: no pass may read another's home or secrets."""
+    launch = tmp_path / "launch"
+    homes = _profile_homes(tmp_path, 3)
+    for name, home in [("launch", launch), *homes]:
+        home.mkdir(exist_ok=True)
+        (home / ".env").write_text(f"MCP_STOP_PROBE={name}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(launch))
+    together = threading.Barrier(len(homes))
+    seen: dict[str, tuple] = {}
+
+    def fake_shutdown(*, scope=None, names=None, timeout=15.0):
+        if scope is not None:
+            together.wait(5)  # every profile pass is inside its own scope at the same time
+        seen[Path(scope).name if scope else "last"] = (get_hermes_home().name, get_secret("MCP_STOP_PROBE"))
+
+    config = SimpleNamespace(multiplex_profiles=True, _runtime_profile_homes=homes)
+    set_multiplex_active(True)
+    try:
+        with reset_mcp_state(), patch("tools.mcp.runtime.shutdown_mcp_servers", fake_shutdown):
+            with _profile_runtime_scope(homes[0][1], hydrate_secrets=False):
+                await run_mcp_shutdown.shutdown_mcp_servers_nonblocking(timeout=5.0, config=config)
+            stopped = dict(seen)  # reset_mcp_state's own exit cleanup calls the fake again
+    finally:
+        set_multiplex_active(False)
+
+    assert stopped == {**{name: (name, name) for name, _home in homes}, "last": ("launch", "launch")}
 
 
 @pytest.mark.asyncio
