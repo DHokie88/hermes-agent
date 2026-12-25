@@ -626,6 +626,26 @@ class TestSpillover:
         assert not old.exists()
         assert (spill_dir / "tc_prune_1.txt").exists()
 
+    def test_read_file_on_a_wrong_archive_name_does_not_say_expired(self, tmp_path, monkeypatch):
+        """A made-up name is called unknown and a miscopied one is corrected; only an old name is "expired"."""
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        from tools.builtin.files.tool import read_file_tool
+        from tools.results import write_pruned_original
+        host_path, _stub = write_pruned_original("the original", "local-c0c0b6b9", "terminal", "call_1")
+        folder, real = os.path.split(host_path)
+        stamp = real.split("_")[1]
+
+        def read(name):
+            return json.loads(read_file_tool(os.path.join(folder, name), task_id="t_wrong_archive"))
+
+        made_up = read(f"local-c0c0b6b9_{stamp}_terminal_00000000.txt")
+        miscopied = read(real.replace("c0c0b6", "c0c0c0b6"))
+        old = read("local-c0c0b6b9_20200101T000000Z_terminal_00000000.txt")
+
+        assert "expired" not in made_up and "cannot be guessed" in made_up["hint"]
+        assert "expired" not in miscopied and miscopied["hint"].endswith(host_path)
+        assert old.get("expired") is True
+
     def test_read_file_on_pruned_archive_says_expired(self, tmp_path, monkeypatch):
         """A pruned archive's pointer read via read_file says "expired", not a generic miss;
         an ordinary missing file keeps the plain not-found result."""

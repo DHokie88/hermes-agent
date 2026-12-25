@@ -28,6 +28,7 @@ else a copy in the sandbox temp dir; (3) ``enforce_turn_budget``.
 
 from __future__ import annotations
 
+import calendar
 import hashlib
 import json
 import logging
@@ -45,7 +46,7 @@ from uuid import uuid4
 from agent.model_metadata import CHARS_PER_TOKEN
 from session_rules.recovery import NO_EFFECT_TOOL_NAMES, tool_may_have_side_effect
 from agent.redaction.exact_stream import redact_exact_values
-from hermes_constants import hermes_home_key
+from hermes_constants import get_hermes_home, hermes_home_key
 from session_rules.media import PRUNED_SUBDIR, SPILLOVER_SUBDIR, archive_refs_in_text
 from tools.registry import _MAX_TOOL_ERROR_CHARS as _TOOL_ERROR_MAX_LEN, registry
 
@@ -302,16 +303,50 @@ def _spillover_retention_hours() -> int:
 _ARCHIVE_PATH_RE = re.compile(r"(?:^|[/\\])(?:spillover|hermes-results|pruned)[/\\][^/\\]+$")
 
 
+# The part of a prune archive's name behind the session: ``_<UTC stamp>_<tool>_<short id>.<ext>`` (write_pruned_original).
+_PRUNED_NAME_TAIL_RE = re.compile(r"_(\d{8}T\d{6}Z)_[A-Za-z0-9_.-]+$")
+
+
 def expired_archive_fields(path: str) -> dict:
     """Extra read_file not-found fields for a persisted-tool-result path: the archive was pruned,
-    so the model gets "expired" instead of a generic miss it might take for a typo (#126351)."""
+    so the model gets "expired" instead of a generic miss it might take for a typo (#126351).
+
+    A miscopied or made-up name is not an expired archive: told "expired", a model tries the next
+    made-up name. The stamp in a prune archive's name tells them apart (:func:`_unknown_archive_fields`)."""
     if not isinstance(path, str) or not _ARCHIVE_PATH_RE.search(path):
         return {}
+    if unknown := _unknown_archive_fields(path):
+        return unknown
     return {"expired": True, "hint": (
             "This was a persisted tool result archive and it has expired (pruned with its "
             "session or by the cache sweep); the full output is no longer recoverable. Inspect "
             "the current state before re-running the original tool — the call that produced it "
             "may already have taken effect.")}
+
+
+def _unknown_archive_fields(path: str) -> dict:
+    """The not-found fields for a prune archive name that was miscopied or never written, else ``{}``.
+
+    Miscopied: exactly one archive has the same stamp, tool and id under another session part. Never
+    written: the stamp is younger than the shortest age the sweep removes, or is no date at all."""
+    name = re.split(r"[/\\]", path)[-1]
+    if (tail := _PRUNED_NAME_TAIL_RE.search(name)) is None:
+        return {}
+    twins = [entry.name for entry in (get_hermes_home() / PRUNED_SUBDIR).glob(f"*{tail[0]}")]
+    if name in twins:  # on the host, but the backend cannot see it: not a wrong name
+        return {}
+    if len(twins) == 1:
+        return {"hint": f"The file name was miscopied. The archive is {path[:-len(name)]}{twins[0]}"}
+    try:
+        written = calendar.timegm(time.strptime(tail[1], "%Y%m%dT%H%M%SZ"))
+    except ValueError:  # digits that are no date: nothing the writer stamps
+        written = math.inf
+    if written <= time.time() - SPILLOVER_MAX_AGE_HOURS * 3600:
+        return {}
+    return {"hint": (
+        "No archive with this name exists, and the name is too recent to have expired. Archive names cannot "
+        "be guessed: copy one exactly from a \"full result:\" pointer or an archive list in this "
+        "conversation. If none names the output you need, read the original source again.")}
 
 
 def referenced_spillover_names(spill_dir) -> set | None:
