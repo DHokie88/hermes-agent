@@ -56,3 +56,19 @@ def test_a_first_open_logs_no_reopen(caplog):
     with caplog.at_level(logging.WARNING, logger="hermes_state"):
         assert open_persistence(profile_scope(home=home)).sessions.get("nope") is None
     assert _reopen_warnings(caplog, home) == []
+
+
+@pytest.mark.parametrize("late", ["read", "write"])
+def test_the_reopen_warning_names_the_late_caller(late, caplog):
+    store = open_persistence(profile_scope(home=_home("alpha", "wal")))
+    assert store.sessions.get("nope") is None
+    close_all_stores()
+
+    def late_caller():
+        return store.sessions.get("nope") if late == "read" else seed_session(store, "s1", "cli")
+
+    with caplog.at_level(logging.WARNING, logger="hermes_state"):
+        late_caller()
+    (record,) = [r for r in caplog.records if r.name == "hermes_state" and "reopening" in r.getMessage()]
+    assert f"was closed while a {late} was" in record.getMessage()
+    assert "in late_caller" in (record.stack_info or "")

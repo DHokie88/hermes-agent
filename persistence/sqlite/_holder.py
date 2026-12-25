@@ -980,6 +980,7 @@ class StoreHolder:
             logger.warning(
                 "state.db connection for %s was closed while a %s was still in "
                 "flight — reopening (teardown/worker race, #94736)", self.db_path, context,
+                stack_info=True,  # names the late caller
             )
 
     def _reopen_after_close_locked(self, context: str = "write") -> sqlite3.Connection:
@@ -1004,6 +1005,7 @@ class StoreHolder:
         logger.warning(
             "state.db connection for %s was closed while a %s was still in "
             "flight — reopening (teardown/worker race, #94736)", self.db_path, context,
+            stack_info=True,  # names the late caller
         )
         try:
             conn = self._open_writer_conn()
