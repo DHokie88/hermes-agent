@@ -59,7 +59,9 @@ def test_profiles_with_the_same_catalog_share_one_merge(merges, pending):
     first = pending("a", chat, tool)
     first[0].capabilities.requires_env.append("SPOILED")  # one profile's change stays its own
     for name in ("b", "c", "d"):
-        assert [(e.name, e.capabilities.requires_env) for e in pending(name, chat, tool)] == [("chat", ["CHAT_TOKEN"])]
+        shared = pending(name, chat, tool)
+        assert [(e.name, e.capabilities.requires_env) for e in shared] == [("chat", ["CHAT_TOKEN"])]
+        shared[0].capabilities.requires_env.append("SPOILED")
     assert len(merges) == 1
 
     # A profile whose own copy differs gets its own answer, also right after the shared one.
