@@ -368,13 +368,10 @@ DEFAULT_CONTEXT_LENGTHS = {
     "x-preview-f": 1_048_576, "ox-alpha": 1_048_576, "union-alpha": 262144,
     "nemotron-3.5-lightning": 1_000_000, "nemotron-3.5-super-vl": 1_000_000, "nemotron": 131072,
     "laguna-s-2.1": 262144, "laguna-xs-2.1": 262144, "trinity": 262144, "elephant": 262144,
-    # Hugging Face Inference Providers — model IDs use org/name format
-    "Qwen/Qwen3.5-397B-A17B": 131072, "Qwen/Qwen3.5-35B-A3B": 131072, "deepseek-ai/DeepSeek-V3.2": 65536,
-    "moonshotai/Kimi-K2.5": 262144, "moonshotai/Kimi-K2.6": 262144, "moonshotai/Kimi-K2-Thinking": 262144,
-    "MiniMaxAI/MiniMax-M2.5": 204800, "XiaomiMiMo/MiMo-V2-Flash": 262144,
+    # Xiaomi MiMo bare ids. The HF org/name rows removed here were dead on arrival (a mixed-case key
+    # never matched the lowercased model name) and stale vs models.dev, which answers first at step 5.
     "mimo-v2.6-pro-ultraspeed": 1048576, "mimo-v2.6-pro": 1048576, "mimo-v2.6-flash": 1048576,
     "mimo-v2-pro": 1048576, "mimo-v2.5-pro": 1048576, "mimo-v2.5": 1048576, "mimo-v2-omni": 262144, "mimo-v2-flash": 262144,
-    "zai-org/GLM-5": 202752,
 }
 # xAI Grok models that ACCEPT `reasoning.effort` (verified live against
 # /v1/responses). Unlisted Grok models still reason natively but 400 on the
@@ -559,7 +556,9 @@ def _catalog_key_matches(key: str, model_lower: str) -> bool:
     """Substring match with version separators normalised on both sides, so a relay slug like
     ``z-ai-glm-5-3`` still hits the ``glm-5.3`` entry instead of the ``glm`` catch-all (#97398).
     Boundary-matched families: a key must be followed by ``-:.@`` or the end, and a key ending in
-    ``-`` is the family default for bare names (``org/`` allowed) continuing with a lineup letter."""
+    ``-`` is the family default for bare names (``org/`` allowed) continuing with a lineup letter.
+    The key is lowercased to match the model name, so a mixed-case ``org/Name`` key is reachable."""
+    key = key.lower()
     if key.startswith(_BOUNDARY_MATCHED_KEY_PREFIXES):
         model_lower = _HYPHENATED_GENERATION_RE.sub(r"\1\2", model_lower)
         if key.endswith("-"):

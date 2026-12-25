@@ -506,14 +506,19 @@ class TestHuggingFaceModels:
 
 
     def test_model_metadata_has_context_lengths(self):
-        """Every HF model should have a context length entry."""
+        """Every HF model resolves to a context window. The org/name rows that used to carry these
+        ids in DEFAULT_CONTEXT_LENGTHS were dead on arrival — the resolver lowercased the model name
+        but not the key, so a mixed-case key could never match — and were stale against models.dev,
+        so they were removed. HF routing is answered by models.dev (the ``huggingface`` provider is
+        mapped in PROVIDER_TO_MODELS_DEV, consulted at the resolver's step 5); the family catch-all
+        in the catalog is the safety net for any id the catalog does not carry."""
+        from agent.model_metadata import DEFAULT_CONTEXT_LENGTHS, _longest_key_match
+        from agent.models_dev import PROVIDER_TO_MODELS_DEV
         from hermes_cli.models import _PROVIDER_MODELS
-        from agent.model_metadata import DEFAULT_CONTEXT_LENGTHS
-        lower_keys = {k.lower() for k in DEFAULT_CONTEXT_LENGTHS}
-        hf_models = _PROVIDER_MODELS["huggingface"]
-        for model in hf_models:
-            assert model.lower() in lower_keys, (
-                f"HF model {model!r} missing from DEFAULT_CONTEXT_LENGTHS"
+        assert PROVIDER_TO_MODELS_DEV.get("huggingface") == "huggingface"
+        for model in _PROVIDER_MODELS["huggingface"]:
+            assert _longest_key_match(DEFAULT_CONTEXT_LENGTHS, model.lower()) is not None, (
+                f"HF model {model!r} resolves no context window"
             )
 
 

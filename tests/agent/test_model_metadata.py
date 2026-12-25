@@ -398,6 +398,49 @@ class TestDefaultContextLengths:
                 api_key="oauth-token",
             ) == 256000
 
+    def test_mixed_case_key_is_found_under_its_own_name(self):
+        """The resolver lowercases the model name but used to compare the RAW key, so a key with
+        an uppercase letter — an HF ``org/Name`` id — could never match its own name and was dead
+        on arrival (the nine removed rows). The key is now lowercased too, so a mixed-case key is
+        found under its full lowercased name, and still only the full name: a bare ``widget-9``
+        must not inherit one host's ``Acme/Widget-9`` limit."""
+        from agent.model_metadata import _catalog_key_matches, _longest_key_match
+        table = {"Acme/Widget-9": 65536, "widget": 128000}
+        assert _catalog_key_matches("Acme/Widget-9", "acme/widget-9") is True
+        assert _longest_key_match(table, "acme/widget-9") == ("Acme/Widget-9", 65536)
+        # Full-name only: the bare name keeps the family answer, never the org/name row's value.
+        assert _longest_key_match(table, "widget-9") == ("widget", 128000)
+
+    def test_every_table_row_is_resolvable_under_its_own_name(self):
+        """No row of DEFAULT_CONTEXT_LENGTHS may be unreachable. The nine mixed-case HF ``org/Name``
+        rows failed this and were removed; the table is kept all-lowercase so a future mixed-case
+        key cannot be silently dead again. A family-default key ending in ``-`` matches a lineup
+        letter after the prefix, so it is probed with a letter."""
+        from agent.model_metadata import _catalog_key_matches
+        unreachable = []
+        for key in DEFAULT_CONTEXT_LENGTHS:
+            probe = key.lower() + "x" if key.endswith("-") else key.lower()
+            if not _catalog_key_matches(key, probe):
+                unreachable.append(key)
+        assert not unreachable, f"catalog rows the resolver can never reach: {unreachable}"
+
+    def test_removed_hf_org_name_ids_keep_their_family_answer(self):
+        """The nine removed org/name rows were dead — they never matched — so removing them changes
+        no number: each id still resolves through its family catch-all exactly as before, and a
+        bare name keeps the family answer rather than inheriting a removed row's value."""
+        from agent.model_metadata import _longest_key_match
+        for model, expected in (
+            ("deepseek-ai/deepseek-v3.2", 128000),  # dead row said 65536; family deepseek is 128000
+            ("zai-org/glm-5", 204800),              # dead row said 202752; family glm-5 is 204800
+            ("moonshotai/kimi-k2.5", 262144),
+            ("minimaxai/minimax-m2.5", 204800),
+            ("xiaomimimo/mimo-v2-flash", 262144),
+            ("qwen/qwen3.5-397b-a17b", 131072),
+        ):
+            hit = _longest_key_match(DEFAULT_CONTEXT_LENGTHS, model)
+            assert hit is not None and hit[1] == expected, (model, hit)
+        assert _longest_key_match(DEFAULT_CONTEXT_LENGTHS, "deepseek-v3.2")[1] == 128000
+
 
 # =========================================================================
 # Codex OAuth context-window resolution (provider="openai-codex")
