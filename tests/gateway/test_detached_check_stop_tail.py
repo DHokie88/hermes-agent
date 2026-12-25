@@ -4,7 +4,6 @@ The stop clears ``runner._draining`` again at the very end (run_shutdown._stop_p
 while the process still lives for seconds. A check that was asleep when the stop began used to see
 "not stopping" on wake and read state.db after the store was closed (the late reopen warning, #94736).
 """
-import asyncio
 import time
 from types import SimpleNamespace
 
@@ -27,7 +26,7 @@ def _authority(recheck):
 
 
 @pytest.mark.asyncio
-async def test_a_hold_check_waking_after_the_stop_teardown_reads_nothing():
+async def test_a_hold_check_waking_after_the_stop_teardown_reads_nothing(monkeypatch):
     reads = []
 
     def recheck(**_):
@@ -36,17 +35,15 @@ async def test_a_hold_check_waking_after_the_stop_teardown_reads_nothing():
 
     authority = _authority(recheck)
     now = time.time()
-    # First due time is first_detected_at + 0 = now + 0.5 s, so the check sleeps before it reads.
+    # First due time is first_detected_at + 0 = now + 5 s, so the check sleeps before it reads.
     hold = {'execution_id': 'admission-worker:a', 'admission_id': 'a', 'target_session_id': 'held-session',
-            'pid': 4242, 'first_detected_at': now + 0.5, 'check_deadline_at': now + 30}
+            'pid': 4242, 'first_detected_at': now + 5, 'check_deadline_at': now + 30}
 
-    async def stop_begins_and_ends_during_the_sleep():
-        await asyncio.sleep(0.1)
+    async def the_stop_runs_during_the_sleep(_seconds):
         authority.runner._draining = True      # the stop begins (_stop_begin_teardown)
         authority.runner._stop_guard_entered = True  # set by disarm_after_teardown on a full stop
         authority.runner._draining = False     # cleared again at the end (_stop_persist_exit_state)
 
-    stopper = asyncio.create_task(stop_begins_and_ends_during_the_sleep())
+    monkeypatch.setattr(detached.asyncio, 'sleep', the_stop_runs_during_the_sleep)
     await detached._run_unverified_check_loop(authority, hold)
-    await stopper
     assert reads == [], 'a check that woke after the stop began must not read the store'
