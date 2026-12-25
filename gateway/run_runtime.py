@@ -759,8 +759,11 @@ def _native_recovery_bindings(runner, authority):
         if (store := authority_persistence(authority)) is None:
             raise StoreUnavailable(f'no storage handle for {authority.profile_id}')
         pending = store.admissions.pending_targets(statuses=frozenset({'queued', 'unknown'}))
+        # The route index is the whole host's: with nothing queued here, no route can bind, and a
+        # lineage read per route per profile was thousands of reads on every start and hot serve.
+        routes = runner.session_store.list_sessions() if pending else []
         bindings = [(owner, origin, runner._adapter_for_source(origin))
-                    for entry in runner.session_store.list_sessions() if entry.origin is not None
+                    for entry in routes if entry.origin is not None
                     for owner in [authority.logical_owner(entry.session_id)] if owner in pending
                     for origin in [recovered_native_source(runner, authority, entry, owner)]]
     return pending, bindings
