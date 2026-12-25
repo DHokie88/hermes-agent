@@ -1862,6 +1862,9 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             )
             return
         _step = GatewayShutdownMixin._quiet_step
+        from gateway.run_shutdown_change_watcher import stop_change_watcher_before_close
+        if not stop_change_watcher_before_close():  # the tui watcher reads these stores: end it first
+            return
         # Close SQLite session DBs so --replace's new gateway does not hit 'database is locked'.
         # ``_session_db`` may wrap the SessionDB it serves (``_db``): unwrap; ``session_store`` holds ``_db``.
         _self_db = getattr(self, "_session_db", None)

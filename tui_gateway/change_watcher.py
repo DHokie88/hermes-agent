@@ -1073,12 +1073,18 @@ def _push_approval_mode_changes() -> None:
 
 
 _skin_watcher_started = False
+_skin_watcher_stop: threading.Event | None = None
+_skin_watcher_thread: threading.Thread | None = None
+
+#: How long a gateway stop waits for the watcher to finish its pass before it decides not to close
+#: the stores under it (a pass that is still running would reopen a closed store).
+_SKIN_WATCHER_STOP_WAIT_S = 1.0
 
 
 def _ensure_skin_watcher() -> None:
     """Start the process's one change watcher (named for its original skin-only duty): cheap
     on-disk signatures → broadcast events, so changes go live without client polling. Idempotent."""
-    global _skin_watcher_started
+    global _skin_watcher_started, _skin_watcher_stop, _skin_watcher_thread
     if _skin_watcher_started:
         return
     _skin_watcher_started = True
@@ -1087,17 +1093,41 @@ def _ensure_skin_watcher() -> None:
         _change_sigs["model_catalog.changed"] = _model_catalog_sig()
     _note_skin_broadcast()  # seed the baseline so only a real change repaints
 
+    stop = threading.Event()  # this start's own signal: a stopped loop never runs another pass
+
     def _loop() -> None:
         while True:
             time.sleep(0.5)
+            if stop.is_set():
+                return
             # A failed skin pass or wake must never end this thread: every push (skin, sessions,
             # groups...) runs on it.
             with contextlib.suppress(Exception):  # health: allow BLE001 -- the next pass re-reads every skin signature
                 _broadcast_skin_if_changed()
+            if stop.is_set():
+                return
             _broadcast_watched_changes()
             with contextlib.suppress(Exception):  # health: allow BLE001 -- the driver's own idle poll still runs
                 _wake_room_drivers()
-    threading.Thread(target=_loop, name="hermes-change-watcher", daemon=True).start()
+    _skin_watcher_stop = stop
+    _skin_watcher_thread = threading.Thread(target=_loop, name="hermes-change-watcher", daemon=True)
+    _skin_watcher_thread.start()
+
+
+def _stop_skin_watcher() -> bool:
+    """Signal the watcher loop to end and wait up to ``_SKIN_WATCHER_STOP_WAIT_S`` for it. Returns True
+    when no watcher thread is left running (never started, or it ended); False when a pass is still in
+    progress. Always re-arms ``_ensure_skin_watcher`` so a later start in this process runs a fresh loop."""
+    global _skin_watcher_started, _skin_watcher_stop, _skin_watcher_thread
+    stop, thread = _skin_watcher_stop, _skin_watcher_thread
+    _skin_watcher_started = False
+    _skin_watcher_stop = None
+    _skin_watcher_thread = None
+    if stop is None or thread is None:
+        return True
+    stop.set()
+    thread.join(_SKIN_WATCHER_STOP_WAIT_S)
+    return not thread.is_alive()
 
 
 def register(server) -> None:
