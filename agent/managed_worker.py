@@ -712,6 +712,26 @@ def _claim_stdin_control():
     return stream
 
 
+def loss_detail(exc: BaseException) -> str:
+    """The short, safe reason the owner's loss log may carry: the error class, plus a
+    fixed token when Hermes' own classifier already named the failure (a provider quota
+    wall, a re-login wall). The message never leaves this process — a provider answer, a
+    request body or a credential can ride in it, the same reason the traceback above is
+    drained into this profile's log and never sent to the owner."""
+    name = type(exc).__name__
+    try:
+        from hermes_cli.turn_exit import credential_failure_flags
+        flags = credential_failure_flags(exc)
+    except ImportError:
+        # The detail is advisory: a classifier that cannot load must not cost the owner the error frame.
+        return name
+    if flags.get('credentials_rate_limited'):
+        return f'{name} rate_limit'
+    if flags.get('credentials_terminal'):
+        return f'{name} auth'
+    return name
+
+
 def main():
     channel = WorkerChannel(os.fdopen(os.dup(sys.stdout.fileno()), 'wb', buffering=0))  # windows-footgun: ok — binary frames
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
@@ -731,10 +751,10 @@ def main():
             from agent.managed_worker_detach.channel import DetachableChannel, detach_spec, identity
             channel = DetachableChannel(channel.stream, detach_spec(frame), identity(frame['scope']))
         execute(frame, channel, controls_in)
-    except Exception:
+    except Exception as exc:
         # Runtime exceptions can contain credentials; the owner gets no raw traceback.
         logger.exception('managed worker failed')
-        channel.send('error', reason='managed_worker_failed')
+        channel.send('error', reason='managed_worker_failed', detail=loss_detail(exc))
         return 1
     finally:
         drain = getattr(channel, 'drain_before_exit', None)

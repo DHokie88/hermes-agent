@@ -1100,8 +1100,11 @@ async def _pump(authority, ref, row, worker, process, scope):
         with authority.sessions[ref.session_id].event_stream.lock:
             if _prompt_frame(authority, ref, row, worker, frame):
                 continue
-        if frame == {'type': 'error', 'reason': 'managed_worker_failed'}:
-            raise AuthorityRefusal('managed_worker_failed')
+        if (frame.get('type') == 'error' and frame.get('reason') == 'managed_worker_failed'
+                and set(frame) <= {'type', 'reason', 'detail'}):
+            # The child's short, safe reason rides the frame: an error class and one fixed
+            # token, never a provider answer. An unknown key is still a protocol violation.
+            raise AuthorityRefusal('managed_worker_failed', detail=_safe_loss_detail(frame.get('detail')))
         kind = frame.get('type')
         if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:
             continue
@@ -1147,6 +1150,72 @@ async def _pump(authority, ref, row, worker, process, scope):
         raise AuthorityRefusal('invalid_worker_frame')
 
 
+# The child's loss detail (agent/managed_worker.py ``loss_detail``): an error class and at most
+# one fixed token. The owner's log accepts nothing else through it, so a provider answer, a
+# request body or a credential can never reach errors.log even from a child that sent one.
+_LOSS_DETAIL_TOKENS = frozenset({'rate_limit', 'auth'})
+
+
+def _safe_loss_detail(detail):
+    """The frame's detail as the loss log may carry it: an error class, optionally plus one
+    fixed token. Anything else — a message, a credential, a non-string — is dropped."""
+    if not isinstance(detail, str):
+        return None
+    parts = detail.split(' ')
+    if len(parts) == 2:
+        head, token = parts
+        return detail if head.isidentifier() and token in _LOSS_DETAIL_TOKENS else None
+    if len(parts) == 1:
+        return detail if parts[0].isidentifier() else None
+    return None
+
+
+def _card_id(policy):
+    """The card a lost worker's log line names, or None for a session that is not a card's."""
+    kanban = getattr(policy, 'kanban_json', None)
+    if not kanban:
+        return None
+    try:
+        context = json.loads(kanban)
+    except (TypeError, ValueError):
+        return None
+    task_id = context.get('task_id') if isinstance(context, dict) else None
+    return task_id if isinstance(task_id, str) and task_id else None
+
+
+def _owner_stop(worker):
+    """Why the owner asked for this worker to stop, or None when it never did.
+
+    The Stop the owner sent (``worker.stop``: a user's, or a gateway shutdown's, whose label
+    rides ``stop_cause`` — a latch set before the worker spawned is consumed onto it at
+    spawn). A worker killed from outside the gateway — a Kanban reclaim, an operator — has
+    neither: the gateway was never told, so it cannot name a stop it did not send."""
+    cause = getattr(worker, 'stop_cause', None)
+    if cause:
+        return cause
+    stop = getattr(worker, 'stop', None)
+    if stop is not None and stop.is_set():
+        return ''  # a user's Stop carries no label
+    return None
+
+
+def _loss_summary(policy, worker, exc, reason):
+    """One short line naming why this worker was lost, for the owner's log: the card when the
+    session is one, the child's own short reason when it sent one, and an owner's Stop in place
+    of a bare transport death when the owner asked for the stop. A refusal keeps its wire code —
+    ``managed_worker_stopped`` already names the stop."""
+    detail = exc.detail if isinstance(exc, AuthorityRefusal) else None
+    if detail:
+        text = f'{reason} ({detail})'
+    elif not isinstance(exc, AuthorityRefusal):
+        stop = _owner_stop(worker)
+        text = reason if stop is None else (f'stopped on purpose ({stop})' if stop else 'stopped on purpose')
+    else:
+        text = reason
+    card = _card_id(policy)
+    return f'{text} card={card}' if card else text
+
+
 async def _turn_lost(authority, ref, row, policy, worker, scope, exc):
     """Use native loss settlement unless the owner is handing off a live worker."""
     from storage_user_copy import error_type_name
@@ -1154,7 +1223,7 @@ async def _turn_lost(authority, ref, row, policy, worker, scope, exc):
         logger.info('Managed worker handed off for re-adoption: pid %s', (worker.worker or (None,))[0])
         raise ManagedWorkerHandedOff() from exc
     reason = exc.reason if isinstance(exc, AuthorityRefusal) else error_type_name(exc)
-    logger.warning('Managed worker lost: %s', reason)
+    logger.warning('Managed worker lost: %s', _loss_summary(policy, worker, exc, reason))
     if scope is None:
         if isinstance(exc, asyncio.CancelledError) or (
                 isinstance(exc, AuthorityRefusal) and exc.reason == 'managed_worker_stopped'):
