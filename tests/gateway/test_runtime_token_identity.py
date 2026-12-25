@@ -180,4 +180,4 @@ def test_ordinary_daemon_keeps_control_auth_and_loop_witness(tmp_path, layout):
                         process.kill()
                         process.wait(timeout=5)
                 if control_path is not None and control_path.parent != home:
-                    control_path.parent.rmdir()
+                    assert not control_path.parent.exists()  # a clean stop removes the directory it made
