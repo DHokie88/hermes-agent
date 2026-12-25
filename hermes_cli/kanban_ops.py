@@ -184,7 +184,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         try:
             with kbc.connect_closing() as conn:
                 return pending_ids(conn)
-        except Exception:
+        except Exception:  # health: allow BLE001 -- a health probe; a failed one must not stop the tick's other output
             return set()
 
     def _on_tick(res):

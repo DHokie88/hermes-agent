@@ -334,7 +334,7 @@ class _KanbanDispatcher:
                 try:
                     conn = _kbc().connect(board=slug)
                     pending[slug] = pending_ids(conn)
-                except Exception:
+                except Exception:  # health: allow BLE001 -- connect() can fail in any way; one bad board must not hide the others
                     continue
                 finally:
                     if conn is not None:
