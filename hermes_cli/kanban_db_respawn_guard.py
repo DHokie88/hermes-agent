@@ -126,8 +126,8 @@ def check_respawn_guard(
         # failure_limit consecutive transport failures; the cooldown only spaced them.
     if latest_run is not None and latest_run["outcome"] == "rate_limited":
         # The provider's own reset time, when the run carries a usable one, replaces the fixed
-        # cooldown. A manual unblock after the run starts the card at once.
-        until = rate_limit_hold_until(conn, task_id, latest_run)
+        # cooldown (0 still means "next tick"). A block and unblock after the run starts the card at once.
+        until = rate_limit_hold_until(conn, task_id, latest_run) if rl_cooldown > 0 else None
         if until is not None:
             if now < until and not _lane_changed_since(conn, task_id, latest_run, row) \
                     and not _unblocked_since(conn, task_id, latest_run["ended_at"]):
@@ -259,7 +259,6 @@ def record_respawn_guard_event(conn: sqlite3.Connection, task_id: str, reason: s
         return False
     _kb._append_event(conn, task_id, "respawn_guarded", payload)
     return True
-
 
 
 # Failing outcomes whose ``_record_task_failure`` path stamps ``last_failure_error`` together

@@ -295,7 +295,7 @@ def stamp_provider_retry(conn: sqlite3.Connection, row, dead: Any) -> Any:
     if not dead.rate_limited:
         return dead
     result = conn.execute(
-        "SELECT payload FROM task_events WHERE task_id = ? AND run_id = ? AND kind = 'worker_result' "
+        "SELECT payload, created_at FROM task_events WHERE task_id = ? AND run_id = ? AND kind = 'worker_result' "
         "ORDER BY id DESC LIMIT 1",
         (row["id"], row["current_run_id"]),
     ).fetchone()
@@ -309,7 +309,8 @@ def stamp_provider_retry(conn: sqlite3.Connection, row, dead: Any) -> Any:
     if isinstance(secs, bool) or not isinstance(secs, int) or secs <= 0:
         return dead
     dead.event_payload["retry_after"] = secs
-    dead.event_payload["retry_until"] = int(time.time()) + secs
+    # Counted from the refusal, not from this sweep: a gateway that was down in between adds no wait.
+    dead.event_payload["retry_until"] = int(result["created_at"]) + secs
     return dead
 
 

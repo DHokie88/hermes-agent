@@ -9,7 +9,7 @@ Without a usable time the fixed cooldown applies as before.
 from __future__ import annotations
 
 import json
-import math
+import os
 import time
 from pathlib import Path
 
@@ -115,8 +115,10 @@ def test_manual_unblock_starts_a_card_held_by_a_provider_time(kanban_home):
     with kbc.connect() as conn:
         tid = _rate_limited_card(conn, ended_at=now - 10, metadata={"retry_until": now + 3600})
         assert kbd.check_respawn_guard(conn, tid) == "rate_limit_cooldown"
-        kb._append_event(conn, tid, "unblocked", {})
-        conn.commit()
+        assert not kb.unblock_task(conn, tid)  # a held card is ``ready``: there is nothing to unblock yet
+        assert kb.block_task(conn, tid, reason="start it now", kind="needs_input")
+        assert kb.unblock_task(conn, tid)
+        assert kb.get_task(conn, tid).status == "ready"
         assert kbd.check_respawn_guard(conn, tid) is None
 
 
@@ -145,3 +147,56 @@ def test_worker_books_only_a_usable_provider_retry_time():
     assert credential_retry_after(AuthError("auth", code="other", retry_after=60)) is None
     assert credential_retry_after(RuntimeError("no hint")) is None
     assert credential_retry_after(AuthError("quota", code=CODEX_RATE_LIMITED_CODE, retry_after=12.2)) == 13
+
+
+def _refused_start(conn, monkeypatch, error, *, refused_ago=0):
+    """A claimed card whose worker booked ``error`` through the real start-failure path and died."""
+    from gateway import session_kanban
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    tid = kb.create_task(conn, title="quota", assignee="a", model_override="m1", provider_override="p1")
+    task = kb.claim_task(conn, tid)
+    context = {"db": str(kb.kanban_db_path()), "task_id": tid, "run_id": task.current_run_id,
+               "claim_lock": task.claim_lock}
+    with kb.write_txn(conn):
+        kb._append_event(conn, tid, "worker_bound", {"pid": os.getpid(), "claim_lock": task.claim_lock},
+                         run_id=task.current_run_id)
+    session_kanban.record_start_failure({"policy": {"kanban_json": json.dumps(context)}}, error)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET worker_pid=?, started_at=? WHERE id=?",
+                     (2**22 + 7, int(time.time()) - 9999, tid))
+        conn.execute("UPDATE task_events SET created_at=created_at-? WHERE task_id=? AND kind='worker_result'",
+                     (refused_ago, tid))
+    kbd.detect_crashed_workers(conn)
+    return tid
+
+
+def _codex_wall(seconds):
+    return AuthError("quota", provider="openai-codex", code=CODEX_RATE_LIMITED_CODE, retry_after=seconds)
+
+
+@pytest.mark.parametrize("refused_ago", [0, 1800])
+def test_refused_start_holds_only_its_own_card_until_the_named_time(kanban_home, monkeypatch, refused_ago):
+    """Refusal -> worker_result -> dead-worker sweep -> closed run -> guard, read by a new connection.
+    The end counts from the refusal, also when the sweep comes late (gateway was down)."""
+    now = int(time.time())
+    with kbc.connect() as conn:
+        tid = _refused_start(conn, monkeypatch, _codex_wall(7200), refused_ago=refused_ago)
+        other = kb.create_task(conn, title="same worker", assignee="a")
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, tid).status == "ready"
+        until = kbg.rate_limit_hold_until(conn, tid)
+        assert until is not None and abs(until - (now - refused_ago + 7200)) <= 30
+        assert kbd.check_respawn_guard(conn, tid) == "rate_limit_cooldown"
+        assert kbd.check_respawn_guard(conn, other) is None
+        monkeypatch.setattr(kbg.time, "time", lambda: until - 1)
+        assert kbd.check_respawn_guard(conn, tid) == "rate_limit_cooldown"
+        monkeypatch.setattr(kbg.time, "time", lambda: until)
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
+def test_disabled_cooldown_also_disables_the_provider_time(kanban_home, monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
+    now = int(time.time())
+    with kbc.connect() as conn:
+        tid = _rate_limited_card(conn, ended_at=now - 10, metadata={"retry_until": now + 3600})
+        assert kbd.check_respawn_guard(conn, tid) is None
