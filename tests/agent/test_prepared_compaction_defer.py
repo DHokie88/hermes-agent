@@ -705,7 +705,8 @@ def test_output_cap_is_reused_only_for_the_settings_it_was_sent_with(tmp_path, m
         thread.join(timeout=5.0)
 
 
-def _run_refused_turn(tmp_path, monkeypatch, *, platform: str, refuse_attempt: int = 1, card_env: bool = False):
+def _run_refused_turn(tmp_path, monkeypatch, *, platform: str, refuse_attempt: int = 1, card_env: bool = False,
+                      refuse_always: bool = False):
     """One turn whose request stops fitting on ``refuse_attempt`` while the prepared pass runs."""
     base_msgs = _messages(24)
     threshold = int(estimate_messages_tokens_rough(base_msgs) * 1.08)
@@ -721,7 +722,7 @@ def _run_refused_turn(tmp_path, monkeypatch, *, platform: str, refuse_attempt: i
         nonlocal builds
         builds += 1
         mutated = dict(payload)
-        if builds == refuse_attempt:
+        if refuse_always or builds == refuse_attempt:
             mutated["extra_body"] = {"max_tokens": context_length}
         return SimpleNamespace(payload=mutated, original_payload=payload, trace=[])
 
@@ -781,3 +782,39 @@ def test_interactive_chat_still_ends_the_turn_softly(tmp_path, monkeypatch):
     _agent, res, sent, _summaries = _run_refused_turn(tmp_path, monkeypatch, platform="cli")
     assert res["compression_deferred"] and not res["failed"]
     assert sent == []
+
+
+def test_card_worker_that_never_fits_ends_after_one_wait(tmp_path, monkeypatch):
+    """The wait is spent once per running pass: a request that never fits cannot loop for ever."""
+    agent, res, _sent, summaries = _run_refused_turn(
+        tmp_path, monkeypatch, platform="cli", card_env=True, refuse_always=True,
+    )
+    assert summaries.count(True) <= 1
+    assert res["api_calls"] <= agent.max_iterations
+    assert agent._wait_for_prepared_pass is False
+
+
+def test_wait_left_over_from_an_ended_turn_does_not_reach_the_next(tmp_path, monkeypatch):
+    """A turn can end between the refusal and the preflight that would use up the wait."""
+    base_msgs = _messages(24)
+    threshold = int(estimate_messages_tokens_rough(base_msgs) * 1.08)
+    agent, cc = _agent_on_route_with_default_cap(tmp_path, monkeypatch, threshold=threshold, room=threshold * 2)
+    res0, allow_finish, _summaries = _seed_running_worker(agent, cc, base_msgs, prompt_tokens=threshold + 200)
+    waited_for = PreparedCompaction._await
+    waits: list[bool] = []
+
+    def _release_then_wait(self, *args, **kwargs):
+        waits.append(True)
+        allow_finish.set()
+        return waited_for(self, *args, **kwargs)
+
+    agent.client.chat.completions.create.side_effect = lambda **_kw: _loop_response(
+        prompt_tokens=threshold + 500, content="turn1-done")
+    agent._wait_for_prepared_pass = True
+    try:
+        with patch.object(PreparedCompaction, "_await", _release_then_wait):
+            assert _run_turn(agent, "turn 1", res0["messages"])["completed"]
+        assert waits == [], "the next turn waited for a summary it did not need"
+    finally:
+        allow_finish.set()
+        wait_until(lambda: cc.prepared_compaction._pending is None, what="prepared worker cleanup")
