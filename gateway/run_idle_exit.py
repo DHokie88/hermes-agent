@@ -8,7 +8,7 @@ it has served nobody and has nothing to do for ``gateway.unmanaged_idle_exit_sec
 
 - no attached client (live ticketed WebSocket, outstanding ticket, or recent HTTP/WS activity);
 - no messaging adapter configured, connected or reconnecting (any profile);
-- no runnable cron job and no kanban task the dispatcher must act on;
+- no runnable cron job and no kanban task this gateway's own dispatcher must act on;
 - no queued/started admission, live managed worker, in-flight agent/cron/API run, background
   process or async delegation, active heartbeat/loop, pending handoff or hosted-room task.
 
@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -113,7 +114,19 @@ def _cron_busy(homes) -> str | None:
     return None
 
 
+def _dispatches_kanban() -> bool:
+    """The two switches ``_kanban_dispatcher_boot`` reads: switched off, this gateway never acts on a card."""
+    if os.environ.get("HERMES_KANBAN_DISPATCH_IN_GATEWAY", "").strip().lower() in {"0", "false", "no", "off"}:
+        return False
+    from hermes_cli.config import load_config
+    return bool((load_config().get("kanban") or {}).get("dispatch_in_gateway", True))
+
+
 def _kanban_busy() -> str | None:
+    """A due card holds the gateway that would dispatch it. With its dispatcher off, a card left
+    ``running`` by a dead worker would hold it forever; a live managed worker counts in ``_ledger_busy``."""
+    if not _dispatches_kanban():
+        return None
     from hermes_cli import kanban_db
     marks = ",".join("?" * len(_KANBAN_DUE_STATUSES))
     for meta in kanban_db.list_boards(include_archived=False):
