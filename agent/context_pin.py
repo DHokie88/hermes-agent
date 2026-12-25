@@ -104,16 +104,16 @@ def advertised_context_length(model: str, base_url: str = "") -> Optional[int]:
     ctx = entry.get("context_length") if isinstance(entry, dict) else None
     if isinstance(ctx, int) and ctx > 0:
         return ctx
-    # The resolver's own match, so this can never name a number the resolver would not use (the
-    # mixed-case org/name rows never match a lowercased name there). It counts only when the key is
-    # the model's exact name, not a family catch-all: full name, or the bare name behind an org
-    # prefix (``qwen/qwen3.6-plus``). Version-normalized, so dot/dash spellings are equal.
+    # The resolver's own match, so this can never name a number the resolver would not use. It
+    # counts only when the key is the model's exact name, not a family catch-all: full name, or the
+    # bare name behind an org prefix (``qwen/qwen3.6-plus``). Version-normalized, so dot/dash
+    # spellings are equal; the key is lowercased as the resolver's matcher does.
     hit = _longest_key_match(DEFAULT_CONTEXT_LENGTHS, model.lower())
     if not hit:
         return None
     key, value = hit
     name = _normalize_model_version(model.lower())
-    return value if _normalize_model_version(key) in (name, name.rsplit("/", 1)[-1]) else None
+    return value if _normalize_model_version(key.lower()) in (name, name.rsplit("/", 1)[-1]) else None
 
 
 def warn_once_on_pin_disagreement(model: str, base_url: str, config_context_length) -> bool:

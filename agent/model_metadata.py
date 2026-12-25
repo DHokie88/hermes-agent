@@ -368,8 +368,7 @@ DEFAULT_CONTEXT_LENGTHS = {
     "x-preview-f": 1_048_576, "ox-alpha": 1_048_576, "union-alpha": 262144,
     "nemotron-3.5-lightning": 1_000_000, "nemotron-3.5-super-vl": 1_000_000, "nemotron": 131072,
     "laguna-s-2.1": 262144, "laguna-xs-2.1": 262144, "trinity": 262144, "elephant": 262144,
-    # Xiaomi MiMo bare ids. The HF org/name rows removed here were dead on arrival (a mixed-case key
-    # never matched the lowercased model name) and stale vs models.dev, which answers first at step 5.
+    # Xiaomi MiMo bare ids.
     "mimo-v2.6-pro-ultraspeed": 1048576, "mimo-v2.6-pro": 1048576, "mimo-v2.6-flash": 1048576,
     "mimo-v2-pro": 1048576, "mimo-v2.5-pro": 1048576, "mimo-v2.5": 1048576, "mimo-v2-omni": 262144, "mimo-v2-flash": 262144,
 }

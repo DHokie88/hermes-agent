@@ -399,30 +399,32 @@ class TestDefaultContextLengths:
             ) == 256000
 
     def test_mixed_case_key_is_found_under_its_own_name(self):
-        """The resolver lowercases the model name but used to compare the RAW key, so a key with
-        an uppercase letter — an HF ``org/Name`` id — could never match its own name and was dead
-        on arrival (the nine removed rows). The key is now lowercased too, so a mixed-case key is
-        found under its full lowercased name, and still only the full name: a bare ``widget-9``
-        must not inherit one host's ``Acme/Widget-9`` limit."""
+        """A mixed-case ``org/Name`` key is found under its full lowercased name and only under
+        the full name: a bare ``widget-9`` must not inherit one host's ``Acme/Widget-9`` limit."""
         from agent.model_metadata import _catalog_key_matches, _longest_key_match
         table = {"Acme/Widget-9": 65536, "widget": 128000}
         assert _catalog_key_matches("Acme/Widget-9", "acme/widget-9") is True
         assert _longest_key_match(table, "acme/widget-9") == ("Acme/Widget-9", 65536)
         # Full-name only: the bare name keeps the family answer, never the org/name row's value.
         assert _longest_key_match(table, "widget-9") == ("widget", 128000)
+        # The pin warning's exact-name check reads the same row in the same case-blind way.
+        from agent.context_pin import advertised_context_length
+        with patch.dict(DEFAULT_CONTEXT_LENGTHS, {"Acme/Widget-9": 65536}):
+            assert advertised_context_length("acme/widget-9", "") == 65536
+            assert advertised_context_length("widget-9", "") is None
 
     def test_every_table_row_is_resolvable_under_its_own_name(self):
-        """No row of DEFAULT_CONTEXT_LENGTHS may be unreachable. The nine mixed-case HF ``org/Name``
-        rows failed this and were removed; the table is kept all-lowercase so a future mixed-case
-        key cannot be silently dead again. A family-default key ending in ``-`` matches a lineup
-        letter after the prefix, so it is probed with a letter."""
-        from agent.model_metadata import _catalog_key_matches
-        unreachable = []
-        for key in DEFAULT_CONTEXT_LENGTHS:
+        """Every row of DEFAULT_CONTEXT_LENGTHS answers with its own window under its own name: no
+        row is unreachable or shadowed by another with a different value. A family-default key
+        ending in ``-`` matches a lineup letter after the prefix, so it is probed with a letter."""
+        from agent.model_metadata import _longest_key_match
+        wrong = {}
+        for key, window in DEFAULT_CONTEXT_LENGTHS.items():
             probe = key.lower() + "x" if key.endswith("-") else key.lower()
-            if not _catalog_key_matches(key, probe):
-                unreachable.append(key)
-        assert not unreachable, f"catalog rows the resolver can never reach: {unreachable}"
+            hit = _longest_key_match(DEFAULT_CONTEXT_LENGTHS, probe)
+            if hit is None or hit[1] != window:
+                wrong[key] = hit
+        assert not wrong, f"rows not answered by their own window: {wrong}"
 
     def test_removed_hf_org_name_ids_keep_their_family_answer(self):
         """The nine removed org/name rows were dead — they never matched — so removing them changes
