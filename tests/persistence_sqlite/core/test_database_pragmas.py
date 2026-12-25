@@ -58,9 +58,8 @@ class TestApplyWalProbe:
             for fd_name in os.listdir(fd_dir):
                 try:
                     target = os.readlink(os.path.join(fd_dir, fd_name))
-                    if "(deleted)" in target and (
-                        "wal" in target.lower() or "shm" in target.lower()
-                    ):
+                    # The file name, not the path: a temp dir below /dev/shm is no SHM sidecar.
+                    if target.endswith(("-wal (deleted)", "-shm (deleted)")):
                         deleted_fds.append(target)
                 except OSError:
                     pass

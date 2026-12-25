@@ -24,17 +24,14 @@ def test_shim_removes_only_its_owned_profile(tmp_path, outcome):
         allocator = bin_dir / "mktemp"
         allocator.write_text('#!/bin/sh\nprintf "%s\\n" "$HOME"\nexit 1\n', encoding="utf-8")
         allocator.chmod(0o755)
-    config = tmp_path / ".config"
-    config.mkdir()
-    (config / "mimeapps.list").write_text(
-        '[Default Applications]\nx-scheme-handler/http=google-chrome.desktop\n'
-        'x-scheme-handler/https=google-chrome.desktop\ntext/html=google-chrome.desktop\n',
-        encoding="utf-8",
-    )
+    # The host's xdg-settings ignores a mimeapps.list entry whose .desktop file is not installed.
+    settings = bin_dir / "xdg-settings"
+    settings.write_text("#!/bin/sh\necho google-chrome.desktop\n", encoding="utf-8")
+    settings.chmod(0o755)
     install = tmp_path / "hermes-agent"
     install.mkdir()
     env = {**os.environ, "HOME": str(tmp_path), "HERMES_HOME": str(tmp_path),
-           "XDG_CONFIG_HOME": str(config), "TMPDIR": str(tmp_path),
+           "TMPDIR": str(tmp_path),
            "PATH": f"{bin_dir}:/usr/bin:/bin", "HERMES_SELFTEST_HOLD_SECONDS": "1",
            "HERMES_UPDATE_SHIM_GRACE_SECONDS": "1", "HERMES_SELFTEST_FAIL": "1" if outcome == "error" else ""}
     process = subprocess.Popen(
