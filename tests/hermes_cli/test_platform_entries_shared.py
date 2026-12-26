@@ -88,6 +88,20 @@ def test_one_pass_parses_the_dotenv_once(merges, pending, monkeypatch):
     assert parsed[1:] == [home, home.parent / "b"]
 
 
+def test_a_later_pass_reads_the_managed_env_anew(merges, pending, tmp_path, monkeypatch):
+    """The administrator's layer changes on its own: what one pass parsed is gone with that pass."""
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    monkeypatch.delenv("POLICY_TOKEN", raising=False)
+    entry = _raw("policy", "POLICY_TOKEN")
+    assert pending("a", entry) == []
+    (managed / ".env").write_text("POLICY_TOKEN=x\n", encoding="utf-8")
+    assert [e.name for e in pending("a", entry)] == ["policy"]
+    (managed / ".env").write_text("POLICY_TOKEN=\n", encoding="utf-8")
+    assert pending("a", entry) == []
+
+
 def test_profiles_with_alternating_catalogs_merge_each_content_once(merges, pending):
     """Profiles that downloaded at different times hold different publications, in any order."""
     chat, other = _raw("chat", "CHAT_TOKEN"), _raw("other", "OTHER_TOKEN")
