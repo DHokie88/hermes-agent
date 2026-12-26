@@ -4,10 +4,13 @@ from contextlib import contextmanager, suppress
 from collections import deque
 from dataclasses import asdict, replace
 from functools import partial
+import io
 import json
 import logging
 import os
 import queue
+import signal
+import stat
 import threading
 from types import SimpleNamespace
 from pathlib import Path
@@ -213,6 +216,9 @@ def worker_turn_scope(frame):
 class ManagedWorker:
     def __init__(self, process):
         self.process = process
+        self._exit_pidfd = _child_pidfd(process)
+        self._exit_lock = threading.Lock()
+        self._exit_end: str | None = None
         # Verified interpreter behind the handle (a launcher trampoline may sit between).
         self.worker = None
         self.write_lock = threading.Lock()
@@ -399,7 +405,6 @@ class ManagedWorker:
         children a killed worker never reaps with _die_with_owner go too. Only while the leader is
         unreaped and still leads its group; otherwise (Windows, gone) the handle alone."""
         if os.name != 'nt' and self.process.poll() is None:
-            import signal
             try:
                 if os.getpgid(self.process.pid) == self.process.pid:
                     os.killpg(self.process.pid, signal.SIGKILL if kill else signal.SIGTERM)  # windows-footgun: ok — POSIX only
@@ -428,6 +433,7 @@ class ManagedWorker:
     def release(self):
         """``close`` without the signals and the wait: a handed-off worker keeps running. A writer
         still blocked in a control write keeps the stream: that ``send`` hangs up when it returns."""
+        self._process_end(freeze=True)
         self.closed.set()
         self._demand.release()
         if self.writer.ident is not None:
@@ -445,6 +451,7 @@ class ManagedWorker:
             self.stderr_drain.join(timeout=5)
 
     def close(self):
+        self._process_end(freeze=True)  # latch even 'unknown' before sending any cleanup signal
         self.closed.set()
         self._demand.release()  # a reader parked between frames exits; one mid-read ends at EOF
         if self.process.poll() is None:
@@ -471,6 +478,19 @@ class ManagedWorker:
             self.stderr_drain.join(timeout=5)  # EOF once the child is gone; the thread closes it
         elif self.process.stderr is not None:
             self.process.stderr.close()
+
+    def _process_end(self, *, freeze=False):
+        # Serialize nonblocking observations and fd disposal; never wait for the child or log here.
+        with self._exit_lock:
+            if self._exit_end is None:
+                self._exit_end = _read_process_end(self.process, self.worker, self._exit_pidfd)
+                if freeze and self._exit_end is None:
+                    self._exit_end = 'exit unknown'
+                if self._exit_end is not None and self._exit_pidfd is not None:
+                    handle, self._exit_pidfd = self._exit_pidfd, None
+                    with suppress(OSError):
+                        handle.close()
+            return self._exit_end
 
 
 def interrupt_managed(authority, actor, ref, generation):
@@ -1224,6 +1244,82 @@ def _loss_summary(policy, worker, exc, reason):
     return f'{text} card={card}' if card else text
 
 
+def _child_pidfd(process) -> io.FileIO | None:
+    """Capture the original child when its worker object is made. A numeric PID alone is not proof:
+    the dispatcher can already have reaped it. The kernel answering waitid for the new pidfd proves
+    it names an unreaped child of ours; the child's own fds prove nothing, as the real worker moves
+    them off the pipes. The pipe check excludes a re-adopted worker, which uses a socket."""
+    if not (hasattr(os, 'pidfd_open') and hasattr(os, 'waitid') and hasattr(os, 'P_PIDFD')):
+        return None
+    pid = getattr(process, 'pid', None)
+    stdin, stdout = getattr(process, 'stdin', None), getattr(process, 'stdout', None)
+    if type(pid) is not int or not isinstance(stdin, io.IOBase) or not isinstance(stdout, io.IOBase):
+        return None
+    fd = None
+    try:
+        inp, out = os.fstat(stdin.fileno()), os.fstat(stdout.fileno())
+        if not stat.S_ISFIFO(inp.st_mode) or not stat.S_ISFIFO(out.st_mode):
+            return None
+        fd = os.pidfd_open(pid)
+        os.waitid(os.P_PIDFD, fd, os.WEXITED | os.WNOHANG | os.WNOWAIT)  # ECHILD: not our unreaped child
+        # Own the fd even if the worker is discarded before normal teardown.
+        handle, fd = io.FileIO(fd, 'rb'), None
+        return handle
+    except (OSError, ValueError):
+        pass  # already reaped, not our child, or the kernel cannot say
+    finally:
+        if fd is not None:
+            with suppress(OSError):
+                os.close(fd)
+    return None
+
+
+def _read_process_end(process, identity, pidfd):
+    """None means still running. On POSIX neither poll nor a cached returncode proves the exit:
+    Popen synthesizes zero if the dispatcher reaped the child, and its PID may have been reused."""
+    try:
+        if identity is not None and identity[0] != process.pid:
+            return 'exit unknown'  # the handle is a launcher, not the verified interpreter
+        if os.name == 'nt' and getattr(process, '_handle', None) is not None:
+            code = process.poll()  # the native process handle identifies this child
+            return None if code is None else f'exit code {code}'
+        if pidfd is None or not hasattr(os, 'waitid') or not hasattr(os, 'P_PIDFD'):
+            return 'exit unknown'
+        end = os.waitid(os.P_PIDFD, pidfd.fileno(), os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except (OSError, ValueError):
+        return 'exit unknown'  # including ECHILD when the dispatcher reaped first
+    if end is None:
+        return None
+    if end.si_code == os.CLD_EXITED:
+        return f'exit code {end.si_status}'
+    try:
+        return f'signal {signal.Signals(end.si_status).name}'
+    except ValueError:  # unnamed real-time signal
+        return f'signal {end.si_status}'
+
+
+def _log_loss(worker, exc, summary):
+    sample = getattr(worker, '_process_end', None)
+    if sample is None:  # re-adoption failed before there was a worker handle
+        logger.warning('Managed worker lost: %s, exit unknown', summary)
+        return
+    end = sample(freeze=not isinstance(exc, (EOFError, OSError, ValueError)))
+    if end is None:
+        # EOF can precede a readable exit status. Only the warning can wait, never settlement.
+        from agent.memory_provider import spawn_context_thread
+
+        def report(deadline):
+            while (observed := sample(freeze=time.monotonic() >= deadline)) is None:
+                time.sleep(.005)
+            logger.warning('Managed worker lost: %s, %s', summary, observed)
+
+        with suppress(RuntimeError):  # thread could not start: report the best available snapshot
+            spawn_context_thread(report, name='managed-loss-report', args=(time.monotonic() + 1,)).start()
+            return
+        end = sample(freeze=True)
+    logger.warning('Managed worker lost: %s, %s', summary, end)
+
+
 async def _turn_lost(authority, ref, row, policy, worker, scope, exc):
     """Use native loss settlement unless the owner is handing off a live worker."""
     from storage_user_copy import error_type_name
@@ -1231,7 +1327,7 @@ async def _turn_lost(authority, ref, row, policy, worker, scope, exc):
         logger.info('Managed worker handed off for re-adoption: pid %s', (worker.worker or (None,))[0])
         raise ManagedWorkerHandedOff() from exc
     reason = exc.reason if isinstance(exc, AuthorityRefusal) else error_type_name(exc)
-    logger.warning('Managed worker lost: %s', _loss_summary(policy, worker, exc, reason))
+    _log_loss(worker, exc, _loss_summary(policy, worker, exc, reason))
     if scope is None:
         if isinstance(exc, asyncio.CancelledError) or (
                 isinstance(exc, AuthorityRefusal) and exc.reason == 'managed_worker_stopped'):
