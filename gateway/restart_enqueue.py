@@ -10,7 +10,8 @@ only by Hermes commands cannot serialize a direct ``systemctl stop``, and no use
 "inspect state, then start" sequence can: ``systemctl start`` on a dead unit is unconditional.
 
 :func:`queue_planned_service_restart` removes the post-exit actor entirely. The gateway queues
-``systemctl restart`` on its OWN unit as its last act before exiting 75, and
+``systemctl restart`` on its OWN unit before the final teardown (status flush, adapter and
+background cleanup; about 6.5 s on an idle gateway) that ends in exit 75, and
 ``--job-mode=fail`` makes the request conditional INSIDE the manager:
 
 * a stop job still PENDING when the request lands makes the manager refuse it (experiment E3d:
@@ -29,9 +30,9 @@ no-ops on the active unit).
 
 The restart job's stop phase TERMs the exiting process (E10a), so the final window sets SIGTERM
 to ``SIG_IGN`` first: without that, every healthy planned restart would trip the shutdown
-handler's forensics (WARNING context line + diagnostic subprocess). Ignoring it is safe in the
-window because the process exits 75 within milliseconds, and a stop landing in it still wins by
-waiting for that exit (E10b/E10c).
+handler's forensics (WARNING context line + diagnostic subprocess). SIGTERM stays ignored until the
+post-teardown backstop re-arms it. A stop landing meanwhile still wins by waiting for the exit
+(E10b/E10c), bounded by ``TimeoutStopSec`` and the shutdown watchdog, as before.
 
 Crash backoff, the exit-78 park and ``StartLimitIntervalSec=0`` are untouched: the queueing
 happens only on the planned-restart exit path, never on a crash exit (E4 keeps its full
@@ -101,8 +102,8 @@ def queue_planned_service_restart(
 ) -> bool:
     """Queue a conditional restart job on this process's own systemd unit; True when queued.
 
-    The planned service-restart exit path calls this as its last act before exiting 75 (see the
-    module docstring for why the request is what it is). Never raises: any refusal, failure or
+    The planned service-restart exit path calls this before the final teardown (see the module
+    docstring for why the request is what it is). Never raises: any refusal, failure or
     non-systemd context returns False, and the restart keeps its ``RestartSec`` wait.
     """
     env = os.environ if environ is None else environ
@@ -114,14 +115,19 @@ def queue_planned_service_restart(
     # (the same marker _stop_impl uses to skip the shutdown watchdog under pytest).
     if env.get("PYTEST_CURRENT_TEST"):
         return False
+    # Children of a unit inherit INVOCATION_ID and its cgroup: only the process systemd itself
+    # started (SYSTEMD_EXEC_PID) may restart the unit, or a gateway nested in another service
+    # would restart that service.
+    if env.get("SYSTEMD_EXEC_PID") != str(os.getpid()):
+        return False
     unit = systemd_unit_of_self(cgroup_text)
     if unit is None:
         return False
     name, user_scope = unit
-    # The restart job's stop phase TERMs us the moment it is queued (E10a). Ignore it for the
-    # final window: the process exits 75 within milliseconds, and a stop landing in the window
-    # still wins by waiting for that exit (E10b/E10c). Best-effort — a disposition we cannot
-    # set only costs the forensics noise it was meant to suppress.
+    # The restart job's stop phase TERMs us the moment it is queued (E10a). Ignore it until the
+    # post-teardown backstop re-arms it: a stop landing meanwhile still wins by waiting for the
+    # exit (E10b/E10c), bounded by TimeoutStopSec and the shutdown watchdog. Best-effort — a
+    # disposition we cannot set only costs the forensics noise it was meant to suppress.
     try:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
     except (OSError, ValueError):

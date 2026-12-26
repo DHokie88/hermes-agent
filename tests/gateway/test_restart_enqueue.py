@@ -13,6 +13,7 @@ E0/E2/E3/E3b-E3e/E10 — see RESULT-restartgap2.md). The race tests drive the pr
 through it, so dropping ``--job-mode=fail`` from the implementation turns them red.
 """
 
+import os
 import subprocess
 from unittest.mock import AsyncMock, patch
 
@@ -34,7 +35,15 @@ SYSTEM_CGROUP_V1 = (
 SCOPE_CGROUP = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-worker.scope"
 BARE_SERVICE_CGROUP = "0::/hermes-gateway.service"  # .service leaf outside a known slice
 
-SUPERVISED = {"INVOCATION_ID": "abc123"}
+SUPERVISED = {"INVOCATION_ID": "abc123", "SYSTEMD_EXEC_PID": str(os.getpid())}
+
+
+def test_skips_for_a_child_of_the_units_main_process():
+    def never(*_args, **_kwargs):
+        raise AssertionError("a nested gateway must not restart the service hosting it")
+
+    env = {**SUPERVISED, "SYSTEMD_EXEC_PID": str(os.getpid() + 1)}
+    assert queue_planned_service_restart(cgroup_text=USER_CGROUP, environ=env, run=never) is False
 
 
 class _FakeProc:
