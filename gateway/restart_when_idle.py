@@ -181,9 +181,17 @@ async def _try_idle_cutover(runner) -> list | None:
         return None
     settled = []
     committed = False
+    rounds = runner._restart_cutover_rounds = getattr(runner, "_restart_cutover_rounds", 0) + 1
+    seconds = runner.__dict__.setdefault("_restart_cutover_seconds", {})
     try:
         for profile, adapter in adapters:
-            if not await _settle_unless_forced(runner, profile, adapter):
+            began = time.monotonic()
+            key = (profile, id(adapter))
+            try:
+                success = await _settle_unless_forced(runner, profile, adapter)
+            finally:
+                seconds[key] = seconds.get(key, 0.0) + time.monotonic() - began
+            if not success:
                 return None
             settled.append((profile, adapter))
         # A reconnect may have replaced an adapter while the barrier awaited. And an update
@@ -194,6 +202,9 @@ async def _try_idle_cutover(runner) -> list | None:
                 or not _idle(runner) or any_buffered_input(runner, admitted=_admitted_turn_keys(runner))):
             return None
         runner._draining = committed = True
+        if seconds:
+            entries = (f"{profile or 'default'} {elapsed:.2f}s" for (profile, _), elapsed in seconds.items())
+            logger.info("Restart cutover in round %d; inbound settle: %s", rounds, ", ".join(entries))
         return settled
     finally:
         if not committed and settled and getattr(runner, "_stop_task", None) is None:
@@ -306,6 +317,8 @@ def request_restart(runner, *, detached: bool, via_service: bool) -> bool:
     async def _restart_when_idle() -> None:
         failures = 0
         settled: list = []
+        runner._restart_cutover_rounds = 0
+        runner._restart_cutover_seconds = {}
         while await await_idle(runner):
             if getattr(runner, "_stop_task", None) is not None:
                 return
