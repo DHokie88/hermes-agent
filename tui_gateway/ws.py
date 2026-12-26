@@ -12,13 +12,17 @@ import concurrent.futures
 import itertools
 import json
 import logging
+import os
 import socket
+import sys
 import threading
 import time
+import traceback
 from typing import Any, Callable
 
 from tui_gateway import server
 from agent.message_sanitization import _sanitize_surrogates
+from gateway.lifecycle_ledger import sample_pressure_stall
 from gateway.session_presence import INPUT_METHODS, ClientPresence, receipt_time as presence_receipt_time
 from hermes_cli.web_server_keepalive import SERVER_CUT_EXTENSION
 from tui_gateway.event_replay import STREAMING_EVENT_TYPES, replay_epoch
@@ -95,6 +99,11 @@ _WS_WRITE_TIMEOUT_S = 10.0
 # later frame and RPC reply parked behind the writer lock (#106369).
 _WS_SEND_DEADLINE_S = 30.0
 _WS_LOG_PAYLOAD_PREVIEW = 240
+# A timed-out write also logs what the loop thread was running; one stack per process per window.
+_STALL_STACK_MIN_INTERVAL_S = 30.0
+_STALL_STACK_FRAMES = 15
+_stall_stack_at = float("-inf")
+_stall_stack_lock = threading.Lock()
 # Frames read ahead of a busy dispatcher. RPCs still dispatch one at a time in arrival order, but on a
 # per-connection task so the read loop keeps answering gateway.ping while a handler blocks (a lock held
 # by a long compaction, a GIL-heavy turn): the client's heartbeat deadline measures the transport, not
@@ -222,6 +231,37 @@ def _cut_by_server(ws: Any) -> bool:
     return bool(extensions and extensions.get(SERVER_CUT_EXTENSION))
 
 
+def _idle_in_selector(frame: Any) -> bool:
+    """The loop's own wait for work. A callback that itself blocks in ``selectors`` is not idle."""
+    waiting = False
+    while frame is not None and os.path.basename(frame.f_code.co_filename) in ("selectors.py", "windows_events.py"):
+        waiting, frame = True, frame.f_back
+    return waiting and frame is not None and frame.f_code.co_name == "_run_once"
+
+
+def _loop_stall_report(loop: asyncio.AbstractEventLoop) -> str | None:
+    """One line: what *loop*'s thread is running now (innermost first; file, line and function only)
+    and the memory pressure. None inside the rate window or when it cannot be read; never raises."""
+    global _stall_stack_at
+    try:
+        # First, before the loop can move on. ``_thread_id`` is asyncio's; a loop without it is skipped.
+        frame = sys._current_frames()[loop._thread_id]  # ty: ignore[unresolved-attribute, missing-attribute]
+        with _stall_stack_lock:
+            now = time.monotonic()
+            if now - _stall_stack_at < _STALL_STACK_MIN_INTERVAL_S:
+                return None
+            _stall_stack_at = now
+        state = "loop already running again, " if _idle_in_selector(frame) else ""
+        stack = " < ".join(f"{f.f_code.co_filename}:{line} {f.f_code.co_name}"
+                           for f, line in itertools.islice(traceback.walk_stack(frame), _STALL_STACK_FRAMES))
+        memory = sample_pressure_stall().get("memory", {})
+        return (f"{state}memory some_avg10={memory.get('some_avg10', 'n/a')} "
+                f"full_avg10={memory.get('full_avg10', 'n/a')} stack (innermost first): {stack}")
+    except Exception:  # health: allow BLE001 -- a diagnostic must never change the write's outcome
+        _log.debug("loop stall stack unavailable", exc_info=True)
+        return None
+
+
 class WSTransport:
     """Per-connection WS transport. ``write`` is safe from any thread *other than* the loop thread owning the
     socket (pool workers marshal onto the loop and block on the future); from the loop thread itself it would
@@ -314,7 +354,10 @@ class WSTransport:
             # The loop is stalled (GIL-heavy turn, delegation), NOT the socket dead: the send is already
             # scheduled and flushes once the loop breathes. Latching _closed here permanently silenced
             # live windows after one slow write; _safe_send_many latches on a real error.
+            stall = _loop_stall_report(self._loop)
             _log.warning("ws write slow (loop stalled >%ss) peer=%s — frame left in flight", _WS_WRITE_TIMEOUT_S, self._peer)
+            if stall:
+                _log.warning("ws loop stall stack peer=%s %s", self._peer, stall)
             return not self._closed
         except Exception as exc:
             self._closed = True
