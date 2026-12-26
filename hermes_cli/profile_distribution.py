@@ -32,6 +32,7 @@ from hermes_cli.profiles import (
     profile_path_is_private,
 )
 from hermes_cli.profiles_initialization import InvalidConsentConfig, is_consent_store, read_consent_config, reset_shared_consent
+from hermes_cli.write_generation import note_write
 from hermes_constants import clear_named_profile_deleted
 from utils import rmtree_readonly
 
@@ -633,6 +634,7 @@ def _copy_dist_payload(staged: Path, target: Path, manifest: DistributionManifes
             _copy_non_config_entries(entries, target)
             if replace:
                 os.replace(prepared, config)
+                note_write(config)
     drop_other_access(config)
 
     # Emit .env.EXAMPLE from manifest if the staged tree didn't ship one

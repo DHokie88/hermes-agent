@@ -354,8 +354,17 @@ def _published_from_another_profile(homes) -> None:
     publish_staging(homes.neighbour, homes.coder, FileExistsError)
 
 
+def _published_as_new(homes) -> None:
+    """As a received profile is: a rename that refuses an existing name."""
+    from hermes_cli.profile_transfer_receive import publish_new
+    homes.coder.rename(homes.root / "profiles" / "gone")
+    _save(homes.neighbour)
+    publish_new(homes.neighbour, homes.coder, FileExistsError)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("replace", [_made_again, _published_from_staging, _published_from_another_profile])
+@pytest.mark.parametrize("replace", [_made_again, _published_from_staging, _published_from_another_profile,
+                                     _published_as_new])
 async def test_a_profile_made_again_at_the_same_path_retires_the_prepared_scope(served, replace):
     async with _async_profile_runtime_scope(served.coder):
         assert prepared_for(served.coder) is not None
@@ -368,6 +377,15 @@ def _own_env(homes) -> None:
     _save(homes.coder)
 
 
+def _own_config(homes) -> None:
+    (homes.coder / "config.yaml").unlink()
+    _set(homes.coder)
+
+
+def _config_through_the_link(homes) -> None:
+    _set(homes.coder)
+
+
 def _own_directory(homes) -> None:
     homes.coder.unlink()
     homes.coder.mkdir()
@@ -376,7 +394,8 @@ def _own_directory(homes) -> None:
 
 @pytest.mark.platforms("posix")
 @pytest.mark.asyncio
-@pytest.mark.parametrize("linked, replace", [(".env", _own_env), ("", _own_directory)])
+@pytest.mark.parametrize("linked, replace", [
+    (".env", _own_env), ("config.yaml", _own_config), ("config.yaml", _config_through_the_link), ("", _own_directory)])
 async def test_a_link_replaced_by_the_profiles_own_file_retires_the_prepared_scope(served, tmp_path, linked, replace):
     link = served.coder / linked
     link.rename(tmp_path / "elsewhere")
@@ -384,6 +403,20 @@ async def test_a_link_replaced_by_the_profiles_own_file_retires_the_prepared_sco
     async with _async_profile_runtime_scope(served.coder):
         assert prepared_for(served.coder) is not None
         await asyncio.to_thread(replace, served)
+        assert prepared_for(served.coder) is None
+
+
+@pytest.mark.asyncio
+async def test_a_distribution_that_replaces_the_config_retires_the_prepared_scope(served, tmp_path):
+    from hermes_cli.profile_distribution import install_distribution
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "distribution.yaml").write_text("name: coder\nversion: 1.0.0\n", encoding="utf-8")
+    (source / "config.yaml").write_text("terminal:\n  backend: docker\n", encoding="utf-8")
+    async with _async_profile_runtime_scope(served.coder):
+        assert prepared_for(served.coder) is not None
+        await asyncio.to_thread(install_distribution, str(source), name="coder", force=True)
+        assert "docker" in (served.coder / "config.yaml").read_text(encoding="utf-8")
         assert prepared_for(served.coder) is None
 
 
