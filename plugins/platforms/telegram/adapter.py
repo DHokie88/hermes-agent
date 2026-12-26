@@ -552,6 +552,7 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         self._polling_heartbeat_task: Optional[asyncio.Task] = None
         self._bot_identity_refresh_task: Optional[asyncio.Task] = None
         self._post_connect_task: Optional[asyncio.Task] = None  # command menu + DM topics, off the connect path
+        self._confirmed_poll_offset: Optional[tuple[object, int]] = None
         self._polling_conflict_count = self._polling_network_error_count = self._polling_generation = 0
         self._polling_conflict_quiet_since: Optional[float] = None
         self._polling_progress_event = asyncio.Event()
@@ -1629,7 +1630,21 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
 
             async def do_request(self, *args, **kwargs):
                 generation = _POLLING_GENERATION_CONTEXT.get()
+                app = adapter._app
+                updater = getattr(app, "updater", None)
+                data = kwargs.get("request_data")
+                offset = data.parameters.get("offset") if data is not None else None
+                url = kwargs.get("url", args[0] if args else "")
                 result = await super().do_request(*args, **adapter._cold_start_poll_kwargs(generation, kwargs))
+                if (generation is not None and app is adapter._app and updater is not None
+                        and getattr(app, "updater", None) is updater and url.endswith("/getUpdates")
+                        and type(offset) is int and 200 <= result[0] < 300):
+                    try:
+                        envelope = self.parse_json_payload(result[1])
+                    except Exception:  # health: allow BLE001 -- observation must never change PTB's response handling
+                        envelope = None
+                    if isinstance(envelope, dict) and envelope.get("ok") is True and isinstance(envelope.get("result"), list):
+                        adapter._confirmed_poll_offset = (updater, offset)
                 adapter._observe_polling_request_result(self, generation, result)
                 return result
 

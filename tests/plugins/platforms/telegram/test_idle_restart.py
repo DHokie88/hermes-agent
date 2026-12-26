@@ -27,6 +27,8 @@ class BotAPI(BaseRequest):
         self.batches = asyncio.Queue()
         self.confirmed = asyncio.Event()
         self.polls = asyncio.Queue()
+        self.confirmations: list[int] = []  # offsets of stop()'s getUpdates(timeout=0)
+        self.confirmation_held = False
 
     @property
     def read_timeout(self):
@@ -45,12 +47,17 @@ class BotAPI(BaseRequest):
             assert request_data is not None
             params = request_data.parameters
             if params["timeout"] == 0:
+                self.confirmations.append(params.get("offset", 0))
+                if self.confirmation_held:  # Bot API: same offset again within 3 s is held 3 s
+                    await asyncio.Event().wait()
                 return 200, b'{"ok":true,"result":[]}'
             offset = params.get("offset", 0)
             self.polls.put_nowait(offset)
             if offset > 2:
                 self.confirmed.set()
             batch = await self.batches.get()
+            if isinstance(batch, bytes):
+                return 200, batch
             return 200, json.dumps({"ok": True, "result": batch}).encode()
         return 200, b'{"ok":true,"result":true}'
 
@@ -302,3 +309,105 @@ async def test_a_force_interrupts_a_restart_settle_already_waiting(monkeypatch):
         await asyncio.wait_for(runner._restart_task, 3)
         runner.stop.assert_awaited_once_with(restart=True, detached_restart=False, service_restart=True)
         assert not handler.release.is_set()
+
+
+@pytest.mark.asyncio
+async def test_restart_does_not_reconfirm_an_offset_the_open_long_poll_already_sent():
+    """A completed empty poll proves the offset, even after the next poll opens."""
+    async with _polling_telegram() as (adapter, app, bot_api, handler):
+        handler.release.set()
+        bot_api.batches.put_nowait([{"update_id": 1}])
+        assert await asyncio.wait_for(bot_api.polls.get(), 3) == 2
+        bot_api.batches.put_nowait([])
+        assert await asyncio.wait_for(bot_api.polls.get(), 3) == 2
+        bot_api.confirmation_held = True
+        bot_api.confirmations.clear()  # the cold start's first poll is also timeout=0
+        assert await asyncio.wait_for(adapter.settle_inbound_for_restart(), 2)
+        assert not app.updater.running and bot_api.confirmations == []
+        bot_api.confirmation_held = False
+        await adapter.resume_inbound_after_restart()
+        assert await asyncio.wait_for(bot_api.polls.get(), 3) == 2  # nothing fetched twice or skipped
+
+
+@pytest.mark.asyncio
+async def test_cutover_logs_settle_time_summed_across_rounds(monkeypatch, caplog):
+    adapter = object()
+    runner = SimpleNamespace(_restart_force_event=asyncio.Event(), _stop_task=None, _draining=False)
+    monkeypatch.setattr(restart_when_idle, "_restart_ingress_adapters", lambda _: [(None, adapter)])
+    monkeypatch.setattr(restart_when_idle, "_ingress_recovering", lambda _: False)
+    monkeypatch.setattr(restart_when_idle, "_admitted_turn_keys", lambda _: set())
+    monkeypatch.setattr(restart_when_idle, "_adapter_dispatch_busy", lambda *_: False)
+    monkeypatch.setattr(restart_when_idle, "any_buffered_input", lambda *_, **__: False)
+    monkeypatch.setattr(restart_when_idle, "_idle", lambda _: True)
+    ticks = iter([0.0, 2.0, 2.0, 5.0])
+    monkeypatch.setattr(restart_when_idle, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    monkeypatch.setattr(restart_when_idle, "_settle_unless_forced", AsyncMock(side_effect=[False, True]))
+    with caplog.at_level("INFO", logger="gateway.run"):
+        assert await restart_when_idle._try_idle_cutover(runner) is None
+        assert await restart_when_idle._try_idle_cutover(runner) == [(None, adapter)]
+    assert "round 2" in caplog.text
+    assert "default 5.00s" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_unfinished_poll_is_not_proof_of_confirmation():
+    async with _polling_telegram() as (adapter, _app, bot_api, handler):
+        handler.release.set()
+        bot_api.batches.put_nowait([{"update_id": 1}])
+        assert await asyncio.wait_for(bot_api.polls.get(), 3) == 2
+        # An old open request need not have reached the origin at all.
+        adapter._open_poll = (2, 0.0)
+        bot_api.confirmations.clear()
+        assert await adapter.settle_inbound_for_restart()
+        assert bot_api.confirmations == [2]
+
+
+@pytest.mark.asyncio
+async def test_api_error_is_not_offset_confirmation():
+    async with _polling_telegram() as (adapter, _app, bot_api, handler):
+        handler.release.set()
+        bot_api.batches.put_nowait([{"update_id": 1}])
+        assert await asyncio.wait_for(bot_api.polls.get(), 3) == 2
+        bot_api.batches.put_nowait(b'{"ok":false,"description":"synthetic failure"}')
+        assert await asyncio.wait_for(bot_api.polls.get(), 3) == 2
+        bot_api.confirmations.clear()
+        assert await adapter.settle_inbound_for_restart()
+        assert bot_api.confirmations == [2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_stop", ["ordinary", "retry"])
+async def test_failed_settle_restores_cleanup_for_ordinary_stop(monkeypatch, second_stop):
+    async with _polling_telegram() as (adapter, app, bot_api, handler):
+        handler.release.set()
+        bot_api.batches.put_nowait([{"update_id": 1}])
+        assert await asyncio.wait_for(bot_api.polls.get(), 3) == 2
+        bot_api.batches.put_nowait([])
+        assert await asyncio.wait_for(bot_api.polls.get(), 3) == 2
+        bot_api.confirmations.clear()
+        real_stop = Updater.stop
+
+        async def fail_stop(_updater):
+            raise RuntimeError("stop failed before entering PTB")
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(Updater, "stop", fail_stop)
+            with pytest.raises(RuntimeError, match="stop failed"):
+                await adapter.settle_inbound_for_restart()
+        if second_stop == "ordinary":
+            await real_stop(app.updater)
+            assert bot_api.confirmations == [2]
+        else:
+            assert await adapter.settle_inbound_for_restart()
+            assert bot_api.confirmations == []
+
+
+@pytest.mark.asyncio
+async def test_restart_still_confirms_an_offset_telegram_may_not_have_seen():
+    async with _polling_telegram() as (adapter, app, bot_api, handler):
+        handler.release.set()
+        bot_api.batches.put_nowait([{"update_id": 1}])
+        assert await asyncio.wait_for(bot_api.polls.get(), 3) == 2
+        bot_api.confirmations.clear()
+        assert await asyncio.wait_for(adapter.settle_inbound_for_restart(), 2)  # poll just sent
+        assert not app.updater.running and bot_api.confirmations == [2]

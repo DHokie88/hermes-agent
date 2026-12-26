@@ -54,6 +54,19 @@ class TelegramHeldInboundMixin:
         if getattr(updater, "running", False):
             await _await_with_thread_deadline(updater.stop(), timeout=_UPDATER_STOP_TIMEOUT, label="stop_inbound")
 
+    def _skip_redundant_read_receipt(self, updater) -> None:
+        """Keep PTB cleanup unless this updater's exact offset has a successful response."""
+        cleanup = getattr(updater, "_Updater__polling_cleanup_cb", None)
+        if not callable(cleanup) or not isinstance(getattr(updater, "_last_update_id", None), int):
+            return
+
+        async def confirm_if_needed() -> None:
+            proof = getattr(self, "_confirmed_poll_offset", None)
+            if proof != (updater, updater._last_update_id):
+                await cleanup()
+
+        updater._Updater__polling_cleanup_cb = confirm_if_needed
+
     async def settle_inbound_for_restart(self) -> bool:
         """Stop polling and drain fetched work, without closing dispatch or egress.
 
@@ -68,6 +81,9 @@ class TelegramHeldInboundMixin:
                 or not app or not app.running or not app.updater or not app.updater.running):
             return False
         progress = (self._polling_generation, self._polling_progress_event, self._polling_progress_accepting)
+        cleanup = getattr(app.updater, "_Updater__polling_cleanup_cb", None)
+        self._skip_redundant_read_receipt(app.updater)
+        wrapper = getattr(app.updater, "_Updater__polling_cleanup_cb", None)
         try:
             # stop_inbound fences recovery synchronously before its first await. In particular,
             # don't enter it while a recovery owns an Updater.start_polling/stop operation.
@@ -87,6 +103,9 @@ class TelegramHeldInboundMixin:
             else:
                 await self._recover_after_restart_barrier_failure(app, "updater stop was not confirmed")
             raise
+        finally:
+            if wrapper is not cleanup and getattr(app.updater, "_Updater__polling_cleanup_cb", None) is wrapper:
+                app.updater._Updater__polling_cleanup_cb = cleanup
         try:
             if app.updater.running:
                 raise RuntimeError("Telegram updater did not stop")
