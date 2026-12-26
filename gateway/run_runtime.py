@@ -17,6 +17,7 @@ import logging
 from pathlib import Path
 import sys
 import threading
+import time
 import uuid
 
 from hermes_cli.update_downgrade_guard import ROLLBACK_DOCS_URL
@@ -217,14 +218,26 @@ async def initialize_gateway_runtime(runner):
     runner.session_runtime_descriptor = descriptor
     registry = SessionAuthorities(homes[0][1], multiplexed=getattr(runner.config, 'multiplex_profiles', False))
     runner.session_authorities = registry
+    # The two heavy parts of the initialization, timed. One line: the parallel store opens, the
+    # per-home loop's sum and its slowest home in seconds only (no name or path of any home).
+    _prewarm_start = time.perf_counter()
     await _prewarm_profile_stores(runner, homes[1:])
+    _prewarm_end = time.perf_counter()
+    _slowest_home_s = 0.0
     for index, (name, home) in enumerate(homes):
+        _home_start = time.perf_counter()
         try:
             await _build_profile_authority(runner, name, home, register=index == 0)
         except Exception as exc:
             if index == 0:
                 raise  # the launch profile's store is the process's own; nothing to park it behind
             _park_reserved_profile(runner, name, home, exc)
+        _slowest_home_s = max(_slowest_home_s, time.perf_counter() - _home_start)
+    _loop_end = time.perf_counter()
+    logger.info("Gateway runtime initialization in %.1fs: profile store prewarm %.1fs, "
+                "authority loop %.1fs (slowest home %.1fs)",
+                _loop_end - _prewarm_start, _prewarm_end - _prewarm_start,
+                _loop_end - _prewarm_end, _slowest_home_s)
     descriptor['authority_epoch'] = registry.launch.epoch
     descriptor['served_profiles'] = registry.served_profiles()
     # Publish this boot's verdict (an empty map clears a previous run's parked set).

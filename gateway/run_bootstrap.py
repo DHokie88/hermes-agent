@@ -1125,19 +1125,28 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         # long ahead of it: one landing within the head start is in the runner's config; a slower one
         # (a clone, another installer's lock) leaves the ready platforms serving and starts when it lands.
         from gateway.run_platform_reconcile import recover_plugins_for_start, start_recovered_platforms
+        # The window from plugin recovery to the control socket is the restart's silent seconds.
+        # Each step is timed; one line after the socket says where they went. Seconds only —
+        # no path, name or key in the line.
+        _recovery_start = time.perf_counter()
         _recovered, _plugin_recovery = await recover_plugins_for_start(skip=sessions_only)
+        _recovery_end = time.perf_counter()
         if _recovered and config is None:
             resolved_config = _reload_config_keeping_multiplex_verdict(resolved_config)
 
         from gateway.run_runtime import initialize_gateway_runtime, pin_launch_store, unpin_launch_store
+        _store_start = time.perf_counter()
         _launch_store_pin = await asyncio.to_thread(pin_launch_store)
+        _store_end = time.perf_counter()
         try:
             runner = GatewayRunner(resolved_config)
         finally:
             unpin_launch_store(_launch_store_pin)
         from gateway.run_sessions_only import apply_sessions_only
         apply_sessions_only(runner, sessions_only)
+        _authority_start = time.perf_counter()
         await initialize_gateway_runtime(runner)
+        _authority_end = time.perf_counter()
         # Multiplex: swap the launch-home file handlers for per-profile routers so each profile's records
         # land in its own logs/. Must run after the runner resolved (possibly None) config and setup_logging.
         # See #82936.
@@ -1187,9 +1196,17 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
 
         # Right after the PID claim (which makes us authoritative). Fatal: local clients attach only
         # with tickets minted on this listener, so startup aborts without it.
+        _socket_start = time.perf_counter()
         _control_server = await _start_gateway_start_control_socket(runner)
+        _socket_end = time.perf_counter()
         if _control_server is None:
             raise RuntimeError("gateway session bootstrap control listener unavailable")
+        logger.info("Gateway runtime ready in %.1fs: plugin recovery %.1fs, "
+                    "launch store %.1fs, session authority %.1fs, "
+                    "control socket %.1fs",
+                    _socket_end - _recovery_start, _recovery_end - _recovery_start,
+                    _store_end - _store_start, _authority_end - _authority_start,
+                    _socket_end - _socket_start)
         # Now the attach channel answers: republish the host record with the settled served set.
         _refresh_host_gateway_record(runner)
         _log_standalone_profiles_at_boot(runner)
