@@ -23,7 +23,7 @@ from agent.turn_overflow import recover_from_overflow
 from agent.turn_failure_copy import _NONRETRYABLE_LABELS
 from agent.turn_interrupt_exit import end_turn_on_interrupt, interruptible_backoff_sleep, is_interrupt_requested
 from agent.turn_recovery import (
-    compute_error_backoff, free_tier_cooldown_ends_turn,
+    compute_error_backoff, free_tier_cooldown_ends_turn, quota_wall_outlasts_card_run,
     log_api_error_attempt,
     max_retries_exhausted_result, nonretryable_client_error_result, recover_after_classification,
     recover_before_classification, route_classified_error, settle_delivered_partial,
@@ -415,6 +415,11 @@ def settle_unrecovered_error(
     attempts_made = min(retry_count, max_retries)
     if is_rate_limited and retry_count < max_retries and free_tier_cooldown_ends_turn(agent, api_error, _base):
         logger.info("%sFree-tier cooldown outlasts the attended wait — ending retries after attempt %s",
+                    agent.log_prefix, retry_count)
+        retry_count = max_retries
+    if is_rate_limited and retry_count < max_retries and quota_wall_outlasts_card_run(
+            api_error, waits_left=max_retries - retry_count):
+        logger.info("%sProvider cooldown outlasts this card run's remaining waits — ending retries after attempt %s",
                     agent.log_prefix, retry_count)
         retry_count = max_retries
     if retry_count >= max_retries:

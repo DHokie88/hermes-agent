@@ -1535,6 +1535,18 @@ def free_tier_cooldown_ends_turn(agent: Any, api_error: Exception, base_url: Any
     return cooldown is not None and cooldown > LIVE_RETRY_WAIT_CAP_S
 
 
+def quota_wall_outlasts_card_run(api_error: Exception, *, waits_left: int) -> bool:
+    """True when a dispatcher-owned board worker meets a cooldown that its remaining capped waits
+    cannot reach. Sleeping them out holds a worker slot for up to 20 minutes and then fails anyway;
+    ending now books the provider's reset time, and the board starts the card again after it."""
+    from agent.delegation_context import owned_kanban_task
+    from agent.retry_utils import RETRY_AFTER_CAP_S, provider_retry_after_seconds
+    if not owned_kanban_task():
+        return False
+    cooldown = provider_retry_after_seconds(api_error)
+    return cooldown is not None and cooldown > RETRY_AFTER_CAP_S * waits_left
+
+
 def validate_response_shape(agent: Any, response: Any) -> tuple[bool, list[str]]:
     """Validate the raw provider response via the transport; ``(response_invalid,
     error_details)``. A Codex ``failed``/``cancelled`` status (e.g. quota exhaustion) is
