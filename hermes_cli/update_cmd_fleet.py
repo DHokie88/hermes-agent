@@ -495,10 +495,9 @@ def _update_owes_fleet_restart(*, receipt: dict | None = None, pending_manual: l
 
 
 def _warn_pending_fleet_restart(*, startup: bool = False) -> None:
-    """Print the fleet-restart warning: a gateway is not running the current code."""
+    """Print the fleet-restart warning: a gateway may not be running the current code."""
     stream = sys.stderr if startup else sys.stdout
-    print("⚠ A gateway is not running the current code.", file=stream)
-    print("  It may still be serving older code.", file=stream)
+    print("⚠ A gateway may not be running the current code.", file=stream)
     if startup:
         print("  Run `hermes update` or `hermes gateway restart`.", file=stream)
 
