@@ -16,7 +16,7 @@ from hermes_cli.memory_provider_migration import (
 )
 from hermes_cli.left_core_migration import rows as table
 from hermes_cli.left_core_migration.homes import (
-    _auth_store, _installed_for_good, _installing, _placed, _placed_copy_removed, _plugin_lists, _read_config,
+    _auth_store, _installed_for_good, _installing, _one_dotenv_parse, _placed, _placed_copy_removed, _plugin_lists, _read_config,
     _tree_lists, plugin_present,
 )
 from hermes_cli.left_core_migration.rows import LeftCoreFeature, feature_in_use
@@ -268,6 +268,7 @@ def _stamp_created(home: Path, config: dict) -> None:
     stamp_new_config(home, config)
 
 
+@_one_dotenv_parse
 def _pending(home: Path, *, say: Callable[[str], None], process_env: bool = False,
              backoff: bool = False, rows: tuple[LeftCoreFeature, ...] = (),
              seen: Optional[set[str]] = None, gateway_start: bool = False) -> list[LeftCoreFeature]:

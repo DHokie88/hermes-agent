@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Optional
 
 from hermes_cli.left_core_migration.homes import (
-    _auth_store, _bundled_plugin_selected, _home_env, _plugin_lists, _plugins_listed, _read_config, _toolset_listed,
+    _auth_store, _bundled_plugin_selected, _home_dotenv, _home_env, _plugin_lists, _plugins_listed, _read_config, _toolset_listed,
 )
 
 logger = logging.getLogger(__name__)
@@ -80,8 +80,7 @@ def singularity_in_use(home: Path, *, process_env: bool = False) -> bool:
     terminal = terminal if isinstance(terminal, dict) else {}
     configured = str(terminal.get("backend") or terminal.get("env_type") or "").strip()
     if not configured:
-        from hermes_cli.env_loader import resolve_home_dotenv
-        configured = resolve_home_dotenv(home).get("TERMINAL_ENV", "").strip()
+        configured = _home_dotenv(home).get("TERMINAL_ENV", "").strip()
     if not configured and process_env:
         from hermes_constants import get_routing_process_hermes_home, hermes_home_key
         if hermes_home_key(home) == hermes_home_key(get_routing_process_hermes_home()):

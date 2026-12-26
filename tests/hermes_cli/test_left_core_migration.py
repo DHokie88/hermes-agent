@@ -6,6 +6,7 @@ Real config/.env files under a temp home; the catalog lookup and the network ins
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -534,3 +535,71 @@ def test_a_gateway_that_keeps_restarting_backs_off_a_failing_platform_install_an
 
     assert len(tries) == 2, tries
     assert len([m for m in told if "waits longer between automatic tries" in m]) == 1, told
+
+
+def _count_parses(monkeypatch) -> list:
+    """The function that asked for each ``.env`` parse of the home named ``home``."""
+    from hermes_cli import env_loader
+    parsed: list = []
+    real = env_loader._parse_dotenv_file
+
+    def parse(path, **kw):
+        if path.parent.name == "home":
+            parsed.append(sys._getframe(1).f_code.co_name)
+        return real(path, **kw)
+    monkeypatch.setattr(env_loader, "_parse_dotenv_file", parse)
+    return parsed
+
+
+def _layer_parses(parsed: list) -> int:
+    """Parses by the layer resolution since the last call (not the config backend's once-per-process one)."""
+    count = parsed.count("layer")
+    parsed.clear()
+    return count
+
+
+def _installs(home: Path) -> list:
+    """The plugins one migration pass of *home* installs."""
+    calls: list = []
+
+    def install(name):
+        calls.append(name)
+        (home / "plugins" / name).mkdir(parents=True)
+        return {"ok": True}
+    lcm.migrate_home(home, install=install, say=lambda message: None)
+    return calls
+
+
+def test_one_pass_parses_the_dotenv_once_and_the_next_pass_reads_anew(tmp_path, monkeypatch):
+    """One parse per name held a gateway start back; a key added later still counts."""
+    from hermes_cli.left_core_migration import migrate as lcm_migrate_module
+    home = _home(tmp_path, env="OPENAI_API_KEY=sk\n", config="model: {}\n")
+    parsed = _count_parses(monkeypatch)
+    monkeypatch.setenv("HERMES_HOME", str(home))  # as at a gateway start: the home is the active one
+    assert lcm_migrate_module._pending(home, say=lambda message: None) == []
+    assert _layer_parses(parsed) == 1
+
+    (home / ".env").write_text("YUANBAO_APP_ID=a\nYUANBAO_APP_SECRET=b\n", encoding="utf-8")
+    assert [f.plugin for f in lcm_migrate_module._pending(home, say=lambda message: None)] == ["yuanbao"]
+    assert _layer_parses(parsed) == 1
+
+
+def test_two_profiles_never_share_dotenv_values(tmp_path):
+    with_keys = _home(tmp_path, "a", env="YUANBAO_APP_ID=a\nYUANBAO_APP_SECRET=b\n")
+    without = _home(tmp_path, "b", env="OPENAI_API_KEY=sk\n")
+    assert _installs(with_keys) == ["yuanbao"]
+    assert _installs(without) == []
+
+
+def test_reusing_the_parse_writes_the_same_config_bytes(tmp_path):
+    from hermes_cli.left_core_migration import migrate as lcm_migrate_module
+    env = "HASS_TOKEN=abc\nYUANBAO_APP_ID=a\nYUANBAO_APP_SECRET=b\nCAMOFOX_URL=http://127.0.0.1:1\n"
+    config = "_config_version: 51\nplatform_toolsets:\n  cli:\n  - terminal\n  - browser\n"
+    once = _home(tmp_path, "once", env=env, config=config)
+    per_name = _home(tmp_path, "per-name", env=env, config=config)
+    pending = lcm_migrate_module._pending
+    found = [f.plugin for f in pending(once, say=lambda message: None)]
+    per_name_pass = getattr(pending, "__wrapped__", pending)  # without the reuse
+    assert found == [f.plugin for f in per_name_pass(per_name, say=lambda message: None)]
+    assert {"homeassistant", "camofox", "yuanbao"} <= set(found)
+    assert (once / "config.yaml").read_bytes() == (per_name / "config.yaml").read_bytes() != config.encode()

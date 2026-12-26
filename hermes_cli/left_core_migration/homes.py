@@ -5,12 +5,41 @@ mode. The predicates and the migrator read a home only through these.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
+
+# The home and its one parse while a :func:`_one_dotenv_parse` call runs.
+_HELD_DOTENV: ContextVar[Optional[tuple[Path, Callable[[], dict[str, str]]]]] = ContextVar(
+    "left_core_held_dotenv", default=None)
+
+
+def _home_dotenv(home: Path) -> dict[str, str]:
+    """*home*'s dotenv layers (:func:`~hermes_cli.env_loader.resolve_home_dotenv`): the parse the running
+    :func:`_one_dotenv_parse` call holds for this home, else read now."""
+    from hermes_cli.env_loader import resolve_home_dotenv
+    held = _HELD_DOTENV.get()
+    return held[1]() if held is not None and held[0] == home else resolve_home_dotenv(home)
+
+
+def _one_dotenv_parse(function: Callable) -> Callable:
+    """*function* (``home`` first) parses that home's dotenv layers at most once per call, however many names
+    its predicates ask for: one parse per name held a gateway start back. Only for a *function* that writes no
+    ``.env``; the next call reads anew."""
+    @functools.wraps(function)
+    def once(home: Path, *args, **kwargs):
+        from hermes_cli.env_loader import resolve_home_dotenv
+        token = _HELD_DOTENV.set((home, functools.cache(lambda: resolve_home_dotenv(home))))
+        try:
+            return function(home, *args, **kwargs)
+        finally:
+            _HELD_DOTENV.reset(token)
+    return once
 
 
 def _host_isolated(home: Path) -> bool:
@@ -164,9 +193,8 @@ def _home_env(home: Path, name: str, *, process_env: bool,
     else, with *process_env* and for the launch home only, the process environment. *dotenv* stands in for that
     resolution, so a caller asking many names parses the files once."""
     from agent.secret_scope import current_secret_scope, current_secret_scope_home
-    from hermes_cli.env_loader import resolve_home_dotenv
     from hermes_constants import get_routing_process_hermes_home, hermes_home_key
-    value = (dotenv() if dotenv else resolve_home_dotenv(home)).get(name, "").strip()
+    value = (dotenv() if dotenv else _home_dotenv(home)).get(name, "").strip()
     scope_home = current_secret_scope_home()
     if not value and scope_home and hermes_home_key(scope_home) == hermes_home_key(home):
         value = str((current_secret_scope() or {}).get(name) or "").strip()
