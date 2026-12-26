@@ -1,3 +1,6 @@
+# health: allow FILE_LINES -- the planned-restart RestartSec skip adds a bounded import + two-line
+# call in _stop_persist_exit_state (the design lives in gateway/restart_enqueue.py). This file is
+# already over target and only ratchets down; the alternative is moving unrelated shutdown code.
 """Stop/drain/restart, scale-to-zero and active-work accounting methods for GatewayRunner.
 
 Split out of ``gateway/run.py``; bound onto ``GatewayRunner`` via the MRO.
@@ -1915,6 +1918,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             # Exit 75 + ``RestartForceExitStatus=75``: systemd replaces us without a racing helper.
             self._exit_code = GATEWAY_SERVICE_RESTART_EXIT_CODE
             self._exit_reason = self._exit_reason or "Gateway restart requested"
+            # Skip the RestartSec dead time: queue the relaunch as a conditional systemd job
+            # from inside the unit; a completed stop always wins (gateway/restart_enqueue.py).
+            from gateway.restart_enqueue import queue_planned_service_restart
+            queue_planned_service_restart()
         self._draining = False
         # Terminal gateway_state: "stopped", or "running" on an UNEXPECTED signal (docker restart,
         # OOM) — container_boot.py only auto-starts gateways last seen "running".
