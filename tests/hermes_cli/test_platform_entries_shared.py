@@ -69,6 +69,25 @@ def test_profiles_with_the_same_catalog_share_one_merge(merges, pending):
     assert [e.name for e in pending("f", chat, tool)] == ["chat"]
 
 
+def test_one_pass_parses_the_dotenv_once(merges, pending, monkeypatch):
+    """Each parse costs milliseconds; one per catalog entry and profile held a gateway start back."""
+    from hermes_cli import env_loader
+
+    parsed: list = []
+    real = env_loader.resolve_home_dotenv
+    monkeypatch.setattr(env_loader, "resolve_home_dotenv", lambda home, **kw: parsed.append(home) or real(home, **kw))
+    entries = [_raw(name, "CHAT_TOKEN") for name in ("one", "two", "three")]
+    assert [e.name for e in pending("a", *entries)] == ["one", "two", "three"]
+    assert len(parsed) == 1
+
+    # Per pass and per home: a later pass reads what the files hold then, another home its own.
+    home = parsed[0]
+    (home / ".env").write_text("OTHER_TOKEN=b\n", encoding="utf-8")
+    assert catalog_platforms.pending_entries(home) == []
+    assert [e.name for e in pending("b", *entries)] == ["one", "two", "three"]
+    assert parsed[1:] == [home, home.parent / "b"]
+
+
 def test_profiles_with_alternating_catalogs_merge_each_content_once(merges, pending):
     """Profiles that downloaded at different times hold different publications, in any order."""
     chat, other = _raw("chat", "CHAT_TOKEN"), _raw("other", "OTHER_TOKEN")

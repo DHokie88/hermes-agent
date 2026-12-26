@@ -18,6 +18,7 @@ left-core migration, so credentials added to a served profile after boot are pic
 
 from __future__ import annotations
 
+import functools
 import logging
 from pathlib import Path
 from typing import Callable
@@ -27,12 +28,12 @@ logger = logging.getLogger(__name__)
 _attempted: dict[str, str] = {}  # home key -> settings fingerprint last tried
 
 
-def _configured(entry, home: Path) -> bool:
+def _configured(entry, home: Path, dotenv: Callable[[], dict[str, str]]) -> bool:
     """Every env name *entry* requires resolves for *home* (dotenv layers, its secret scope, the process
     env for the launch home): read as :func:`left_core_migration.homes._home_env` reads a platform credential."""
     from hermes_cli.left_core_migration.homes import _home_env
     names = entry.capabilities.requires_env
-    return bool(names) and all(_home_env(home, name, process_env=True) for name in names)
+    return bool(names) and all(_home_env(home, name, process_env=True, dotenv=dotenv) for name in names)
 
 
 def _served_env(home: Path) -> set[str]:
@@ -80,15 +81,18 @@ def pending_entries(home: Path, *, _catalog: list | None = None) -> list:
     left core claims its credentials too, while its plugin is not there yet or *home* disables it
     (:func:`_left_core_env`)."""
     from hermes_cli.default_plugins import _installed_dir, _recorded, fetch_allowed
+    from hermes_cli.env_loader import resolve_home_dotenv
     from hermes_cli.left_core_migration import LEFT_CORE
     from hermes_cli.left_core_migration.homes import _plugins_listed
     from hermes_cli.plugin_identity import plugin_identity
     owned = {feature.plugin for feature in LEFT_CORE}
+    # One parse of the .env files for all entries: parsing them per name took most of a gateway start's wait.
+    dotenv = functools.cache(lambda: resolve_home_dotenv(home))
     done = _recorded(home)
     catalog = _catalog if _catalog is not None else _catalog_entries(allow_network=fetch_allowed(home))
     candidates = [entry for entry in catalog
                   if entry.category == "platform" and entry.name not in owned and entry.name not in done
-                  and _configured(entry, home) and _installed_dir(home, entry) is None
+                  and _configured(entry, home, dotenv) and _installed_dir(home, entry) is None
                   and not _plugins_listed(home, plugin_identity(entry.name))[1]]
     served = _served_env(home) | _left_core_env() if candidates else set()
     return [entry for entry in candidates if not set(entry.capabilities.requires_env) <= served]
