@@ -590,7 +590,7 @@ def test_startup_warn_prints_when_marker_present(capsys):
     update_cmd._write_fleet_restart_pending_marker()
     update_cmd._warn_pending_fleet_restart_on_startup()
     err = capsys.readouterr().err
-    assert "did not restart running gateways" in err
+    assert "not running the current code" in err
     assert "hermes gateway restart" in err
 
 
@@ -735,7 +735,7 @@ def test_startup_warn_kept_when_inventory_holds_unclassified_serve(monkeypatch, 
 
     update_cmd._warn_pending_fleet_restart_on_startup()
 
-    assert "did not restart running gateways" in capsys.readouterr().err
+    assert "not running the current code" in capsys.readouterr().err
     assert update_cmd_fleet._fleet_restart_obligation_armed()
 
 
@@ -758,7 +758,7 @@ def test_startup_warn_kept_without_positive_evidence(monkeypatch, capsys, disk_s
 
     update_cmd._warn_pending_fleet_restart_on_startup()
 
-    assert "did not restart running gateways" in capsys.readouterr().err
+    assert "not running the current code" in capsys.readouterr().err
     assert update_cmd_fleet._fleet_restart_obligation_armed()
 
 
@@ -819,7 +819,7 @@ def test_obligation_kept_when_gateway_serves_stale_code_on_carried_checkout(monk
 
     update_cmd._warn_pending_fleet_restart_on_startup()
 
-    assert "did not restart running gateways" in capsys.readouterr().err
+    assert "not running the current code" in capsys.readouterr().err
     assert update_cmd_fleet._fleet_restart_obligation_armed()
 
 
@@ -853,7 +853,7 @@ def test_startup_warn_kept_when_receipt_owed_gateway_is_down(monkeypatch, capsys
 
     update_cmd._warn_pending_fleet_restart_on_startup()
 
-    assert "did not restart running gateways" in capsys.readouterr().err
+    assert "not running the current code" in capsys.readouterr().err
     assert update_cmd_fleet._fleet_restart_obligation_armed()
 
 
@@ -932,6 +932,94 @@ def test_startup_warn_silent_when_completed_update_fleet_restarted_onto_moved_ch
     assert capsys.readouterr().err == ""
 
 
+# ── Wording regressions: the warning states the evidence, not a blamed cause ──
+#
+# A completed no-op update that restarted the fleet, followed by a LATER checkout landing,
+# leaves the gateway on an intermediate SHA: the restart is still owed and the warning must
+# fire — without blaming an interrupted update or asserting a mixed-module state the
+# code-identity probe does not prove. A genuinely pending update receipt must still fire.
+
+
+def test_startup_warn_kept_when_completed_noop_update_leaves_fleet_behind_head(monkeypatch, capsys):
+    """A completed update's receipt cannot discharge a fleet a LATER checkout landing left stale.
+
+    The last update was a no-op that restarted the gateway onto the code it had (``pre == post``);
+    a further landing then moved HEAD on. The gateway runs an intermediate SHA — neither the
+    receipt's ``post_update.sha`` nor today's checkout — so the restart this warning names is
+    still owed, and the wording must state the evidence rather than a cause it cannot prove.
+    """
+    receipt_sha, gateway_sha, checkout = "a" * 40, "b" * 40, "c" * 40
+    monkeypatch.setattr(
+        "hermes_cli.update_receipt.read_latest_receipt",
+        lambda: {
+            "kind": "update", "outcome": "success", "exit_code": 0,
+            "pre_update": {"sha": receipt_sha}, "post_update": {"sha": receipt_sha},
+            "gateway_restart": {
+                "restarted_services": ["hermes-gateway"], "relaunched_profiles": [],
+                "externally_supervised_profiles": [], "killed_pids": [], "failed_units": [],
+                "incomplete": False, "phase_error": "",
+            },
+            "fleet": [{"profile": "default", "pid": 7, "code_sha": receipt_sha, "state": "current"}],
+            "plan": {"runtimes": [{"kind": "gateway", "profile": "default", "code_sha": receipt_sha, "pid": 1}]},
+        },
+    )
+    _patch_marker_sha(monkeypatch, checkout)
+    monkeypatch.setattr(
+        "hermes_cli.update_receipt.collect_fleet_versions",
+        lambda **kwargs: [
+            {"profile": "default", "pid": 42, "code_sha": gateway_sha, "code_version": "0.21.3", "state": "stale"}
+        ],
+    )
+    assert not update_cmd_fleet._fleet_restart_obligation_armed()
+
+    update_cmd._warn_pending_fleet_restart_on_startup()
+
+    err = capsys.readouterr().err
+    assert "not running the current code" in err
+    assert "hermes gateway restart" in err
+    assert "pulled new code" not in err
+    assert "did not restart running gateways" not in err
+    assert "mixed sys.modules" not in err
+
+
+def test_startup_warn_kept_when_genuine_pending_update_receipt_owes_restart(monkeypatch, capsys):
+    """The warning's original job still holds: an update whose restart phase never completed
+    (``gateway_restart.incomplete``) leaves the fleet on the pre-update SHA while HEAD already
+    moved to the pulled code — a genuinely pending restart, owed to the live fleet."""
+    pre, pulled = "a" * 40, "b" * 40
+    monkeypatch.setattr(
+        "hermes_cli.update_receipt.read_latest_receipt",
+        lambda: {
+            "kind": "update", "outcome": "partial", "exit_code": 1,
+            "pre_update": {"sha": pre}, "post_update": {"sha": pulled},
+            "gateway_restart": {
+                "restarted_services": [], "relaunched_profiles": [],
+                "externally_supervised_profiles": [], "killed_pids": [], "failed_units": [],
+                "incomplete": True, "phase_error": "",
+            },
+            "fleet": [{"profile": "default", "pid": 7, "code_sha": pre, "state": "stale"}],
+            "plan": {"runtimes": [{"kind": "gateway", "profile": "default", "code_sha": pre, "pid": 1}]},
+        },
+    )
+    _patch_marker_sha(monkeypatch, pulled)
+    monkeypatch.setattr(
+        "hermes_cli.update_receipt.collect_fleet_versions",
+        lambda **kwargs: [
+            {"profile": "default", "pid": 42, "code_sha": pre, "code_version": "0.21.2", "state": "stale"}
+        ],
+    )
+    assert not update_cmd_fleet._fleet_restart_obligation_armed()
+
+    update_cmd._warn_pending_fleet_restart_on_startup()
+
+    err = capsys.readouterr().err
+    assert "not running the current code" in err
+    assert "hermes gateway restart" in err
+    assert "pulled new code" not in err
+    assert "did not restart running gateways" not in err
+    assert "mixed sys.modules" not in err
+
+
 # ── Inventory-less markers discharge on live-fleet evidence (#115638) ──
 #
 # A marker written without an inventory line (legacy markers, or a pull that raced
@@ -972,7 +1060,7 @@ def test_startup_warn_kept_when_inventory_less_marker_fleet_stale(monkeypatch, c
 
     update_cmd._warn_pending_fleet_restart_on_startup()
 
-    assert "did not restart running gateways" in capsys.readouterr().err
+    assert "not running the current code" in capsys.readouterr().err
     assert update_cmd_fleet._fleet_restart_obligation_armed()
 
 # ── Empty-inventory marker: a pull that recorded no gateway owes nothing (#115311) ──
@@ -1144,7 +1232,7 @@ def test_startup_warn_kept_when_sha_less_marker_fleet_is_all_external(monkeypatc
 
     update_cmd._warn_pending_fleet_restart_on_startup()
 
-    assert "did not restart running gateways" in capsys.readouterr().err
+    assert "not running the current code" in capsys.readouterr().err
     assert update_cmd_fleet._fleet_restart_obligation_armed()
 
 
@@ -1212,7 +1300,7 @@ def test_startup_gateway_run_still_warns_for_other_gateway_on_old_code(monkeypat
 
     _start_gateway(monkeypatch, ["hermes", "gateway", "run"])
 
-    assert "did not restart running gateways" in capsys.readouterr().err
+    assert "not running the current code" in capsys.readouterr().err
     assert update_cmd_fleet._fleet_restart_obligation_armed()
 
 
@@ -1227,7 +1315,7 @@ def test_startup_gateway_run_still_warns_when_same_profile_runs_old_code(monkeyp
 
     _start_gateway(monkeypatch, ["hermes", "gateway", "run"])
 
-    assert "did not restart running gateways" in capsys.readouterr().err
+    assert "not running the current code" in capsys.readouterr().err
     assert update_cmd_fleet._fleet_restart_obligation_armed()
 
 
@@ -1239,7 +1327,7 @@ def test_ordinary_command_still_warns_while_no_gateway_restarted(monkeypatch, ca
 
     _start_gateway(monkeypatch, ["hermes", "status"])
 
-    assert "did not restart running gateways" in capsys.readouterr().err
+    assert "not running the current code" in capsys.readouterr().err
     assert update_cmd_fleet._fleet_restart_obligation_armed()
 
 
@@ -1279,4 +1367,4 @@ def test_receipt_owed_restart_still_warns(monkeypatch, capsys, argv, fleet):
 
     _start_gateway(monkeypatch, argv)
 
-    assert "did not restart running gateways" in capsys.readouterr().err
+    assert "not running the current code" in capsys.readouterr().err
