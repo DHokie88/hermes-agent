@@ -3,8 +3,54 @@ import asyncio
 import logging
 import re
 import threading
+import time
 
 import pytest
+
+
+_READY_NUMBERS = re.compile(
+    r'Gateway runtime ready in (\d+(?:\.\d+)?)s: plugin recovery (\d+(?:\.\d+)?)s, '
+    r'launch store (\d+(?:\.\d+)?)s, session authority (\d+(?:\.\d+)?)s, '
+    r'control socket (\d+(?:\.\d+)?)s, other (\d+(?:\.\d+)?)s')
+
+
+def _ready_line_values(line):
+    """The six displayed seconds of the ready line: total, four named parts, other."""
+    match = _READY_NUMBERS.search(line)
+    assert match, line
+    return tuple(float(value) for value in match.groups())
+
+
+def _assert_ready_line_accounts(line):
+    """The total equals the four named parts plus 'other' within display rounding.
+
+    Each of the five displayed components is rounded to the nearest 0.1 s (error at
+    most half a rounding unit each), so the rounded total can differ from the sum of
+    the rounded parts by at most 0.30 s; a little slack covers float representation.
+    """
+    total, *parts = _ready_line_values(line)
+    assert abs(total - sum(parts)) <= 0.35, line
+
+
+class _ScriptedClock:
+    """Drop-in ``time`` module stand-in scripting ``perf_counter``.
+
+    Every attribute except ``perf_counter`` passes through to the real module, so
+    only the boot window's clock is controlled. A window timed more often than
+    scripted fails loudly (IndexError) instead of silently reusing a value.
+    """
+
+    def __init__(self, values):
+        self._values = list(values)
+        self._index = 0
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def perf_counter(self):
+        value = self._values[self._index]
+        self._index += 1
+        return value
 
 
 @pytest.mark.asyncio
@@ -67,10 +113,11 @@ async def test_ready_publication_failure_stops_cron_and_housekeeping(monkeypatch
                  if 'Gateway runtime ready in' in record.getMessage()]
         assert len(ready) == 1, ready
         for label in ('plugin recovery', 'launch store',
-                      'session authority', 'control socket'):
+                      'session authority', 'control socket', 'other'):
             assert re.search(re.escape(label) + r' \d+(?:\.\d+)?s',
                              ready[0]), ready[0]
         assert str(get_hermes_home()) not in ready[0], ready[0]
+        _assert_ready_line_accounts(ready[0])
         initialized = [record.getMessage() for record in caplog.records
                        if 'Gateway runtime initialization in' in record.getMessage()]
         assert len(initialized) == 1, initialized
@@ -78,6 +125,64 @@ async def test_ready_publication_failure_stops_cron_and_housekeeping(monkeypatch
             assert re.search(re.escape(label) + r' \d+(?:\.\d+)?s',
                              initialized[0]), initialized[0]
         assert str(get_hermes_home()) not in initialized[0], initialized[0]
+    finally:
+        stopped.set()
+        for thread in threads:
+            thread.join(timeout=2)
+
+
+@pytest.mark.asyncio
+async def test_ready_line_other_covers_every_unmeasured_interval(monkeypatch, caplog):
+    """'other' is the residue of the total: it must carry the work BETWEEN the four
+    named stages, and the parts plus other must equal the total exactly.
+
+    A scripted clock gives each of the window's eight perf_counter reads a distinct
+    value, so the reported numbers pin down which intervals are measured and which
+    fall into 'other' — deterministic, no wall-clock dependence, no sleeps.
+    """
+    from gateway import run_bootstrap, run_runtime
+    from gateway.config import GatewayConfig
+    from hermes_constants import get_hermes_home
+
+    get_hermes_home().chmod(0o700)
+    stopped = threading.Event()
+    threads = []
+
+    def start_owned_threads(runner):
+        for _ in range(2):
+            thread = threading.Thread(target=stopped.wait, daemon=True)
+            thread.start()
+            threads.append(thread)
+        return stopped, None, *threads
+
+    def refuse_ready(runner):
+        raise RuntimeError('gateway stopped before session API readiness')
+
+    monkeypatch.setattr(run_bootstrap, '_start_gateway_start_cron_and_housekeeping', start_owned_threads)
+    monkeypatch.setattr(run_runtime, 'publish_gateway_runtime_ready', refuse_ready)
+    # The eight reads in order: recovery start/end, store start/end, authority start/end,
+    # socket start/end. The gaps between the pairs are the unmeasured intervals:
+    # 12->13 the config-reload verdict, 14->15 runner construction, 16->20 the
+    # logging/signal wiring between authority completion and the socket start.
+    monkeypatch.setattr(
+        run_bootstrap, 'time',
+        _ScriptedClock([10.0, 12.0, 13.0, 14.0, 15.0, 16.0, 20.0, 21.0]))
+    caplog.set_level(logging.INFO, logger='gateway.run')
+    try:
+        with pytest.raises(RuntimeError, match='before session API readiness'):
+            await asyncio.wait_for(run_bootstrap.start_gateway(GatewayConfig()), 30)
+        ready = [record.getMessage() for record in caplog.records
+                 if 'Gateway runtime ready in' in record.getMessage()]
+        assert len(ready) == 1, ready
+        assert str(get_hermes_home()) not in ready[0], ready[0]
+        total, recovery, store, authority, socket_s, other = _ready_line_values(ready[0])
+        assert (total, recovery, store, authority, socket_s) == (11.0, 2.0, 1.0, 1.0, 1.0), ready[0]
+        # 'other' is exactly the three unmeasured gaps (1 + 1 + 4) and larger than any
+        # single named stage: it carries the between-stage work, not a stage of its own.
+        assert other == 6.0, ready[0]
+        assert other > max(recovery, store, authority, socket_s), ready[0]
+        assert total == recovery + store + authority + socket_s + other, ready[0]
+        _assert_ready_line_accounts(ready[0])
     finally:
         stopped.set()
         for thread in threads:

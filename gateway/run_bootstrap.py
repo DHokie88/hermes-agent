@@ -1201,12 +1201,21 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         _socket_end = time.perf_counter()
         if _control_server is None:
             raise RuntimeError("gateway session bootstrap control listener unavailable")
+        # 'other' is the residue of the total, NOT a measured stage: the config reload verdict, the
+        # runner construction, the logging/signal wiring and every interval between the four named
+        # steps. Parts plus other equal the total by construction, so the line accounts for the
+        # whole silent window within display rounding.
+        _boot_total = _socket_end - _recovery_start
+        _boot_other = (_boot_total - (_recovery_end - _recovery_start)
+                       - (_store_end - _store_start)
+                       - (_authority_end - _authority_start)
+                       - (_socket_end - _socket_start))
         logger.info("Gateway runtime ready in %.1fs: plugin recovery %.1fs, "
                     "launch store %.1fs, session authority %.1fs, "
-                    "control socket %.1fs",
-                    _socket_end - _recovery_start, _recovery_end - _recovery_start,
+                    "control socket %.1fs, other %.1fs",
+                    _boot_total, _recovery_end - _recovery_start,
                     _store_end - _store_start, _authority_end - _authority_start,
-                    _socket_end - _socket_start)
+                    _socket_end - _socket_start, _boot_other)
         # Now the attach channel answers: republish the host record with the settled served set.
         _refresh_host_gateway_record(runner)
         _log_standalone_profiles_at_boot(runner)
