@@ -11,7 +11,8 @@ only by Hermes commands cannot serialize a direct ``systemctl stop``, and no use
 
 :func:`queue_planned_service_restart` removes the post-exit actor entirely. The gateway queues
 ``systemctl restart`` on its OWN unit before the final teardown (status flush, adapter and
-background cleanup; about 6.5 s on an idle gateway) that ends in exit 75, and
+background cleanup; about 0.2 s on a warm idle gateway, about 6.5 s when the restart lands
+during start-up warm-up) that ends in exit 75, and
 ``--job-mode=fail`` makes the request conditional INSIDE the manager:
 
 * a stop job still PENDING when the request lands makes the manager refuse it (experiment E3d:
