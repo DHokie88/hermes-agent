@@ -403,9 +403,10 @@ def fts_rebuild_admission(db_path, *, timeout_seconds=None):
         elif not acquired:
             record = None if _IS_WINDOWS else _read_lock_holder_record(handle)
             if timeout <= 0:
-                # Non-blocking probe from an in-process retry: keep it quiet.
-                logger.info("FTS rebuild lock %s is busy — deferring this retry "
-                            "(the stale-FTS breadcrumb keeps it retryable). Recorded holder: %s.",
+                # Non-blocking probe (open that found the breadcrumb, or in-process retry): keep it quiet.
+                logger.info("FTS rebuild lock %s is busy — deferring this non-blocking "
+                            "admission attempt (the stale-FTS breadcrumb keeps it retryable). "
+                            "Recorded holder: %s.",
                             lock_path, _describe_lock_holder(record))
             else:
                 logger.warning("FTS rebuild lock %s held by another process for more than %.0fs — deferring "

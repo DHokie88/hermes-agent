@@ -18,6 +18,7 @@ prove nothing.
 
 import contextlib
 import errno
+import select
 import subprocess
 import sqlite3
 import sys
@@ -27,11 +28,11 @@ from pathlib import Path
 import pytest
 
 from persistence.sqlite._holder import StoreHolder
-from persistence.sqlite._schema import retry_deferred_fts_recovery
+from persistence.sqlite._schema import _FTS_BASE_TRIGGERS, retry_deferred_fts_recovery
 from persistence.sqlite._schema_ddl import FTS_STALE_KEY, _FTS_TRIGGERS
 from persistence.sqlite._state import common as state_common
 from persistence.sqlite.conversation._store.messages import append_message
-from persistence.sqlite.conversation._store.search import rebuild_fts
+from persistence.sqlite.conversation._store.search import rebuild_fts, search_messages
 from persistence.sqlite.conversation._store.sessions import create_session
 
 pytestmark = pytest.mark.skipif(
@@ -611,3 +612,210 @@ class TestDeferredFtsRetryInProcess:
             gw.close()
         assert _meta_value(db_path, FTS_STALE_KEY) == "1"
         assert _base_fts_triggers(db_path) == set()
+
+
+# ---------------------------------------------------------------------------
+# Startup admission: what an open does while another process owns the rebuild.
+#
+# Breadcrumb already set: the deferral is durable, so the open probes once and
+# goes on without the index. It used to wait the whole budget (120 s) on every
+# start under a stuck holder.
+#
+# Missing trigger or pre-v3 layout: the open WAITS. Deferring here writes the
+# breadcrumb and drops the triggers, which needs the write lock a live rebuild
+# holds (the open then fails) and undoes the index that rebuild just finished.
+# A sleeping lock holder shows neither, so those tests race two real openers.
+# ---------------------------------------------------------------------------
+
+
+def _make_degraded_store(db_path: Path, shape: str) -> None:
+    """*shape*: ``stale`` (breadcrumb, no triggers), ``trigger`` (one base trigger
+    missing) or ``layout`` (base index over raw ``messages``, before storage v3)."""
+    d = StoreHolder(db_path=db_path)
+    if not d._fts_enabled:
+        d.close()
+        pytest.skip("FTS5 unavailable in this build")
+    create_session(d, "s1", source="test")
+    append_message(d, "s1", "user", "hello degraded startup")
+    d.close()
+    raw = sqlite3.connect(str(db_path))
+    if shape == "stale":
+        raw.execute(
+            "INSERT INTO state_meta (key, value) VALUES (?, '1') "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (FTS_STALE_KEY,),
+        )
+        for trig in _FTS_TRIGGERS:
+            raw.execute(f"DROP TRIGGER IF EXISTS {trig}")
+    elif shape == "trigger":
+        raw.execute(f"DROP TRIGGER {min(_FTS_BASE_TRIGGERS)}")
+    else:
+        bodies = [
+            raw.execute("SELECT sql FROM sqlite_master WHERE name = ?", (t,)).fetchone()[0]
+            for t in _FTS_BASE_TRIGGERS
+        ]
+        for trig in _FTS_BASE_TRIGGERS:
+            raw.execute(f"DROP TRIGGER {trig}")
+        raw.execute("DROP TABLE messages_fts")
+        raw.execute("DROP VIEW messages_fts_src")
+        raw.execute(
+            "CREATE VIRTUAL TABLE messages_fts USING fts5("
+            "content, tool_name, tool_calls, content='messages', content_rowid='id')"
+        )
+        raw.execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+        for body in bodies:
+            raw.execute(body)
+        raw.execute("DELETE FROM state_meta WHERE key = 'fts_storage_version'")
+    raw.commit()
+    raw.close()
+
+
+# argv: db, name of the _schema function whose first call pauses ("" = none).
+# Both waiting constants are shrunk; the rebuild budget stays far above the pause.
+_OPENER_SCRIPT = """
+import sys
+from pathlib import Path
+from persistence.sqlite import _schema
+from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite._state import common
+from persistence.sqlite.conversation._store.messages import append_message
+
+StoreHolder._WRITE_PATIENCE_S = 0.2
+common._FTS_REBUILD_LOCK_TIMEOUT_SECONDS = 60.0
+pause = sys.argv[2]
+if pause:
+    real = getattr(_schema, pause)
+    def paused(*args, **kwargs):
+        setattr(_schema, pause, real)
+        print("rebuilding", flush=True)
+        sys.stdin.readline()
+        return real(*args, **kwargs)
+    setattr(_schema, pause, paused)
+print("opening", flush=True)
+try:
+    holder = StoreHolder(db_path=Path(sys.argv[1]))
+except Exception as exc:
+    print(f"failed: {type(exc).__name__}: {exc}", flush=True)
+    sys.exit(0)
+print("healthy" if holder._fts_enabled and not holder._fts_stale else "degraded", flush=True)
+sys.stdin.readline()
+append_message(holder, "s1", "user", "written by an opener")
+print("written", flush=True)
+sys.stdin.readline()
+holder.close()
+"""
+
+
+@contextlib.contextmanager
+def _opener(db_path: Path, pause: str = ""):
+    """A real process that opens the store and keeps it open."""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _OPENER_SCRIPT, str(db_path), pause],
+        cwd=Path(state_common.__file__).parents[3],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        bufsize=0,  # select() below must see every line readline() has not taken
+    )
+    try:
+        assert _line(proc) == "opening"
+        yield proc
+    finally:
+        proc.kill()
+        proc.communicate(timeout=10)
+
+
+def _line(proc) -> str:
+    return proc.stdout.readline().decode().strip()
+
+
+def _go_on(proc) -> None:
+    proc.stdin.write(b"\n")
+
+
+class TestStartupAdmission:
+    def test_contended_breadcrumb_startup_returns_promptly(self, tmp_path, monkeypatch):
+        db_path = tmp_path / "state.db"
+        _make_degraded_store(db_path, "stale")
+        # Budget far above the bound: only a non-blocking probe beats it.
+        monkeypatch.setattr(state_common, "_FTS_REBUILD_LOCK_TIMEOUT_SECONDS", 30.0)
+        with _rebuild_lock_held_by_other_process(db_path, hold_seconds=60.0):
+            t0 = time.monotonic()
+            d = StoreHolder(db_path=db_path)
+            elapsed = time.monotonic() - t0
+            try:
+                assert elapsed < 15.0
+                assert d._fts_enabled is False
+                assert d._fts_stale is True
+            finally:
+                d.close()
+        assert _meta_value(db_path, FTS_STALE_KEY) == "1"
+        assert _base_fts_triggers(db_path) == set()
+
+    def test_contended_trigger_repair_waits_then_defers(self, tmp_path, monkeypatch):
+        """A stuck holder still costs this open the full budget (accepted limit)."""
+        db_path = tmp_path / "state.db"
+        _make_degraded_store(db_path, "trigger")
+        monkeypatch.setattr(state_common, "_FTS_REBUILD_LOCK_TIMEOUT_SECONDS", 1.0)
+        with _rebuild_lock_held_by_other_process(db_path, hold_seconds=60.0):
+            t0 = time.monotonic()
+            d = StoreHolder(db_path=db_path)
+            elapsed = time.monotonic() - t0
+            try:
+                assert elapsed >= 1.0
+                assert d._fts_enabled is False
+                assert d._fts_stale is True
+            finally:
+                d.close()
+        assert _meta_value(db_path, FTS_STALE_KEY) == "1"
+        assert _base_fts_triggers(db_path) == set()
+
+        # Holder gone: the next open rebuilds and restores the full family.
+        d2 = StoreHolder(db_path=db_path)
+        try:
+            assert d2._fts_enabled is True
+            assert d2._fts_stale is False
+            append_message(d2, "s1", "user", "needle-after-startup-deferral")
+            assert search_messages(d2, "needle-after-startup-deferral")
+        finally:
+            d2.close()
+        assert _meta_value(db_path, FTS_STALE_KEY) is None
+        assert _base_fts_triggers(db_path) == set(_FTS_TRIGGERS)
+
+    @pytest.mark.parametrize(
+        ("shape", "pause"),
+        [
+            # paused before the first statement: the second opener could write
+            pytest.param("trigger", "_ensure_fts_schema", id="trigger-repair"),
+            # paused inside BEGIN IMMEDIATE: the second opener cannot write
+            pytest.param("layout", "_execute_ddl_script_transactional", id="layout-rebuild"),
+        ],
+    )
+    def test_second_opener_outlasts_a_live_rebuild(self, tmp_path, shape, pause):
+        """Two real openers at once: the second waits out a rebuild longer than the
+        write patience, and both end with the index on and in sync."""
+        db_path = tmp_path / "state.db"
+        _make_degraded_store(db_path, shape)
+        with _opener(db_path, pause) as first:
+            assert _line(first) == "rebuilding"
+            with state_common.fts_rebuild_admission(db_path, timeout_seconds=0) as admitted:
+                assert admitted is False
+            with _opener(db_path) as second:
+                # Ten times the write patience, and past SQLite's own 1 s busy timeout.
+                early = select.select([second.stdout], [], [], 3.0)[0]
+                outcome = _line(second) if early else None
+                _go_on(first)
+                assert _line(first) == "healthy"
+                assert (outcome or _line(second)) == "healthy"
+                assert outcome is None  # it waited; it did not run beside the rebuild
+
+                assert _meta_value(db_path, FTS_STALE_KEY) is None
+                assert _base_fts_triggers(db_path) == set(_FTS_TRIGGERS)
+                for proc in (first, second):
+                    _go_on(proc)
+                    assert _line(proc) == "written"
+        raw = sqlite3.connect(str(db_path))
+        try:
+            hits = "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH ?"
+            assert raw.execute(hits, ("degraded",)).fetchone()[0] == 1
+            assert raw.execute(hits, ("opener",)).fetchone()[0] == 2
+        finally:
+            raw.close()

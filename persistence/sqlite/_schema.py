@@ -94,8 +94,8 @@ _FTS_HOLDER_ESCALATE_SECONDS = 60.0
 # peer (a supervised service on the same HERMES_HOME), not a transient one worth waiting out (#106393).
 _FTS_HOLDER_FUTILE_ATTEMPTS = 10
 _FTS_HOLDER_FUTILE_SECONDS = 1800.0
-# retry_deferred_fts_recovery cadence: startup paid the full admission wait once; later
-# retries are non-blocking probes whose spacing doubles up to the cap.
+# retry_deferred_fts_recovery cadence: like an open that finds the breadcrumb, each retry is a
+# non-blocking probe; the spacing doubles up to the cap.
 _FTS_STALE_RETRY_SECONDS = 60.0
 _FTS_STALE_RETRY_MAX_SECONDS = 3600.0
 # message_uid legacy backfill: rows per UPDATE (short write-lock holds) and the extra time one open may spend.
@@ -652,7 +652,7 @@ def _defer_stale_fts_for_holders(holder: StoreHolder, cursor: sqlite3.Cursor, fo
 
 def _recover_stale_fts(holder: StoreHolder, cursor: sqlite3.Cursor, *, legacy: bool, timeout_seconds=None) -> bool:
     """Atomically rebuild stale base/trigram indexes and resume syncing. *timeout_seconds*
-    bounds the admission wait (None = full startup budget, ``0`` = non-blocking retry).
+    bounds the admission wait (None = full budget, ``0`` = non-blocking: the open and the in-process retry).
     Fails closed: holders or a lost admission race leave the breadcrumb set."""
     foreign_holders = holder._foreign_state_db_holders()
     if foreign_holders and _defer_stale_fts_for_holders(holder, cursor, foreign_holders):
@@ -1472,7 +1472,8 @@ def _init_fts(holder: StoreHolder, cursor: sqlite3.Cursor) -> None:
     if not holder._fts_stale:
         _migrate_misaligned_fts_source(holder, cursor, legacy=legacy_fts)
     if holder._fts_stale:
-        if not _recover_stale_fts(holder, cursor, legacy=legacy_fts):
+        # The breadcrumb is already durable, so losing admission costs nothing: never wait for the holder here.
+        if not _recover_stale_fts(holder, cursor, legacy=legacy_fts, timeout_seconds=0.0):
             holder._fts_enabled = holder._trigram_available = False
     else:
         base_sql, trigram_sql = _FTS_DDL[legacy_fts]
@@ -1525,8 +1526,8 @@ def _run_admitted_startup_rebuild(holder: StoreHolder, cursor, rebuild_fn) -> No
     optional trigger; deferral therefore still drops every trigger and persists the stale
     breadcrumb. A later recovery path restores the complete family.
 
-    See #93200.
-    See #105790.
+    Waits the full budget: the deferral below needs the write lock and undoes a live peer's rebuild.
+    See #93200, #105790.
     """
     with fts_rebuild_admission(holder.db_path) as admitted:
         if admitted:
