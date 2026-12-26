@@ -1,12 +1,14 @@
 """Process-tree termination and post-kill survivor verification for ProcessRegistry."""
 
+import contextvars
 import logging
 import os
 import signal
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from hermes_cli._subprocess_compat import windows_hide_flags
 
@@ -17,8 +19,41 @@ logger = logging.getLogger("terminal_backends.process_registry")
 
 
 class ProcessTerminationMixin:
-    """The subclass supplies ``_host_pid_is_ours``, ``_is_host_pid_alive``,
-    ``_detached_host_fate`` and ``_daemon_term_grace_seconds``. See ProcessRegistry."""
+    """The subclass supplies ``_host_pid_is_ours``, ``_is_host_pid_alive``, ``_detached_host_fate``,
+    ``_daemon_term_grace_seconds``, ``kill_process`` and ``_write_checkpoint``. See ProcessRegistry."""
+
+    if TYPE_CHECKING:
+        def kill_process(self, session_id: str, *, source: str = ..., consume_output: bool = ...) -> dict: ...
+        def _write_checkpoint(self, extra_entries: Optional[list[dict[str, Any]]] = None): ...
+
+    _KILL_WORKERS = 8
+
+    def _kill_each(self, targets: "list[ProcessSession]", **options) -> list[dict]:
+        """``kill_process`` for every target; one that raises does not spare the others. Host processes
+        are killed side by side: each may use up its whole grace window, and a gateway stop is offline
+        for the sum. Sandbox kills share their environment's shell, so they run one after the other."""
+        def kill(session: "ProcessSession") -> dict:
+            try:
+                return self.kill_process(session.id, **options)
+            except Exception as e:
+                logger.warning("Kill failed for %s", session.id, exc_info=True)
+                return {"status": "error", "error": str(e)}
+
+        host = [s for s in targets if s.env_ref is None]
+        if len(host) < 2:
+            return [kill(s) for s in targets]
+        futures, inline = [], [s for s in targets if s.env_ref is not None]
+        with ThreadPoolExecutor(max_workers=self._KILL_WORKERS, thread_name_prefix="kill-all") as pool:
+            for index, session in enumerate(host):
+                try:  # a thread does not inherit the caller's profile and sandbox scope
+                    futures.append(pool.submit(contextvars.copy_context().run, kill, session))
+                except RuntimeError:  # an atexit sweep: the interpreter starts no more threads
+                    inline += host[index:]
+                    break
+            results = [kill(s) for s in inline] + [future.result() for future in futures]
+        # Each kill snapshots the running table before it writes; the last writer may hold an older one.
+        self._write_checkpoint()
+        return results
 
     @staticmethod
     def _proc_alive(proc) -> bool:

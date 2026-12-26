@@ -2032,7 +2032,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 and s.id not in exclude_ids and (not s.exited or s._scope_stop_pending)
                 and not (lifecycle and s.persist_on_release)
             ]
-        results = [self.kill_process(s.id, source=source, consume_output=consume_output) for s in targets]
+        results = self._kill_each(targets, source=source, consume_output=consume_output)
         return sum(
             r.get("status") in {"killed", "already_exited"} and "scope_stop_failed" not in r
             for r in results)
